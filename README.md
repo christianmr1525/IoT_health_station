@@ -26,6 +26,11 @@ ESP32 pulse-oximeter (BPM, SpO2) and room air monitor (CO/VOC, temperature, humi
 
 ## Quick start
 
+```bash
+git clone https://github.com/christianmr1525/IoT_health_station.git
+cd IoT_health_station
+```
+
 ### Local demo (Python 3.11+, no hardware or Docker)
 
 ```bash
@@ -33,7 +38,7 @@ python -m pip install --require-hashes -r requirements.lock
 python -m backend.app --demo --open-browser
 ```
 
-On Windows, use `py -3 -m ...` if `python` is not on your PATH. The command seeds a 3-station simulation (including hypoxia, CO spikes, and offline LWT events) into SQLite and opens `http://127.0.0.1:8095`.
+On Windows, use `py -3 -m ...` if `python` is not on your PATH. The command seeds a 3-station simulation (including hypoxia, CO spikes, and offline LWT events) into SQLite and opens `http://127.0.0.1:8095`. Stop with `Ctrl+C`.
 
 **Verify it is running:** open `http://127.0.0.1:8095/health` (or run `curl http://127.0.0.1:8095/health`) and check for `"status":"ok"`.
 
@@ -51,7 +56,11 @@ cp .env.example .env
 docker compose --profile sim up -d --build
 ```
 
-Then open `http://127.0.0.1:8095`.
+Then open `http://127.0.0.1:8095`. To stop the containers:
+
+```bash
+docker compose --profile sim down
+```
 
 ---
 

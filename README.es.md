@@ -26,6 +26,11 @@ Monitor biomédico (BPM, SpO2) y de calidad del aire (CO/VOC, temperatura, humed
 
 ## Inicio rápido
 
+```bash
+git clone https://github.com/christianmr1525/IoT_health_station.git
+cd IoT_health_station
+```
+
 ### Demo local (Python 3.11+, sin hardware ni Docker)
 
 ```bash
@@ -33,7 +38,7 @@ python -m pip install --require-hashes -r requirements.lock
 python -m backend.app --demo --open-browser
 ```
 
-En Windows, usa `py -3 -m ...` si `python` no está en el PATH. El comando inicia 3 estaciones simuladas (incluyendo episodios de hipoxia, picos de CO y desconexiones LWT), guarda los datos en SQLite y abre `http://127.0.0.1:8095`.
+En Windows, usa `py -3 -m ...` si `python` no está en el PATH. El comando inicia 3 estaciones simuladas (incluyendo episodios de hipoxia, picos de CO y desconexiones LWT), guarda los datos en SQLite y abre `http://127.0.0.1:8095`. Se detiene con `Ctrl+C`.
 
 **Verificar que arrancó bien:** abre `http://127.0.0.1:8095/health` (o ejecuta `curl http://127.0.0.1:8095/health`) y confirma `"status":"ok"`.
 
@@ -51,7 +56,11 @@ cp .env.example .env
 docker compose --profile sim up -d --build
 ```
 
-Luego abre `http://127.0.0.1:8095`.
+Luego abre `http://127.0.0.1:8095`. Para apagar los contenedores:
+
+```bash
+docker compose --profile sim down
+```
 
 ---
 
