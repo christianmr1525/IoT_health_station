@@ -413,20 +413,18 @@ class SQLiteStorage:
         include_acked: bool = False,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        clauses: list[str] = []
-        params: list[Any] = []
-        if device_id:
-            clauses.append("device_id = ?")
-            params.append(device_id)
-        if not include_acked:
-            clauses.append("acknowledged = 0")
-
-        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        params.append(limit)
+        dev_filter = device_id or None
+        acked_flag = 1 if include_acked else 0
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM alerts {where_sql} ORDER BY id DESC LIMIT ?",
-                params,
+                """
+                SELECT * FROM alerts
+                WHERE (? IS NULL OR device_id = ?)
+                  AND (? = 1 OR acknowledged = 0)
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (dev_filter, dev_filter, acked_flag, limit),
             ).fetchall()
 
         return [
