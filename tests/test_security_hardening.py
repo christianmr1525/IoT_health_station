@@ -29,6 +29,7 @@ from backend.resilience import (
     read_secret_file,
     resolve_client_ip,
 )
+from backend.schema import TelemetryValidationError, validate_status_payload
 from backend.storage import SQLiteStorage
 from backend.web import create_web_server
 
@@ -282,6 +283,25 @@ class TestWebZeroTrustAndHeaders(unittest.TestCase):
         self.assertEqual(code, 200)
         events = json.loads(raw)["events"]
         self.assertTrue(any(e["event_type"] == "alert_ack" for e in events))
+
+        # Request smuggling guard: Transfer-Encoding rejected with 411
+        smuggle_headers = {
+            "X-API-Key": "secret-alpha",
+            "X-CSRF-Token": self.csrf_token,
+            "Content-Type": "application/json",
+            "Transfer-Encoding": "chunked",
+        }
+        code, _, _ = self._req(
+            f"/api/alerts/{alert_id}/ack",
+            method="POST",
+            headers=smuggle_headers,
+            body=b"0\r\n\r\n",
+        )
+        self.assertEqual(code, 411)
+
+        # Strict status schema rejects unexpected keys
+        with self.assertRaises(TelemetryValidationError):
+            validate_status_payload('{"device_id":"st-1","status":"online","extra":1}')
 
     def test_sse_per_ip_quota_over_http_and_trusted_proxy_ip(self) -> None:
         self.assertEqual(

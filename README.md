@@ -39,7 +39,7 @@ flowchart TB
   MQ["Mosquitto MQTT (:1883 / :8883)\nhealth/devices/{id}/telemetry & status (LWT)"]
   VAL["Schema & Security Guard\nBounds · NaN · Anti-Spoof · DLQ"]
   CLIN["Clinical Alert Evaluator\nSpO2 / BPM / CO / Temp + Cooldown"]
-  DB["SQLite WAL Storage\ndevices · telemetry · alerts · dlq"]
+  DB["SQLite WAL Storage\ndevices · telemetry · alerts · dlq · audit_log"]
   WEB["Hardened HTTP + SSE Server (127.0.0.1:8095)\nCSP · CSRF · Idempotency-Key · /health · /metrics"]
 
   ESP -->|JSON QoS 1| MQ --> VAL --> CLIN --> DB
@@ -53,15 +53,22 @@ flowchart TB
 
 ```text
 IoT_health_station/
+├── .github/
+│   ├── workflows/ci.yml       # Ruff, Bandit, pip-audit, Trivy (config/secret/SBOM) & ESP32 TLS/non-TLS CI
+│   └── dependabot.yml         # Automated weekly updates for Actions, pip, and Docker
 ├── Firmware/                  # ESP32 DevKit V4 firmware (IoT_health_station.ino, filters.h, config.example.h)
 ├── backend/                   # Python 3.11+ ingestion pipeline, SQLite WAL storage, simulator & HTTP/SSE server
 │   └── static/                # Zero-CDN clinical instrument web UI (index.html, styles.css, app.js)
 ├── Hardware/                  # SolidWorks 3D CAD models & STL enclosure files
 ├── Photos/                    # Dashboard & physical prototype photos
-├── mosquitto/                 # Mosquitto broker config & topic ACLs
-├── tests/                     # Unit, clinical-safety, resilience & localhost-security tests
-├── Dockerfile                 # Non-root (UID 10001) container image
-├── docker-compose.yml         # Mosquitto + backend + optional simulator profile
+├── mosquitto/                 # Mosquitto dev & TLS prod configs (mosquitto.conf, mosquitto.prod.conf, acl)
+├── tests/                     # Unit, clinical-safety, resilience & security tests (26 tests)
+├── .env.example               # Environment variables template (retention, API key ring, proxy CIDRs, TLS)
+├── Dockerfile                 # Non-root (UID 10001) container image pinned by SHA-256 digest
+├── docker-compose.yml         # Sandboxed Mosquitto + backend + optional simulator profile
+├── Makefile                   # Common dev targets (install, demo, run, test, lint, up, down)
+├── pyproject.toml             # Ruff linter configuration
+├── requirements.lock          # Hash-verified Python dependency lockfile
 └── requirements.txt           # Runtime Python dependency (paho-mqtt)
 ```
 
@@ -78,7 +85,7 @@ IoT_health_station/
 Runs an in-process 3-station biomedical/environmental simulator, SQLite WAL storage, and the live SSE dashboard on `http://127.0.0.1:8095`:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 python -m backend.app --demo --open-browser
 ```
 *(On Windows, if `python` is not on PATH, use `py -3 -m ...`.)*
@@ -195,7 +202,7 @@ Open `http://127.0.0.1:8095` in your browser.
 python -m unittest discover -s tests -v
 # Or using Makefile: make test / make lint / make demo
 ```
-*(14/14 unit, clinical-safety, resilience & localhost-security tests passing; GitHub Actions runs `ruff`, `compileall`, `unittest`, `pip-audit`, `Trivy`, and ESP32 `arduino-cli` firmware compilation.)*
+*(26/26 unit, clinical-safety, resilience & security tests passing; GitHub Actions runs `ruff`, `compileall`, `unittest`, `Bandit` SAST, `pip-audit`, `Trivy` config/secret/CycloneDX SBOM scans, and dual `USE_TLS=0` / `USE_TLS=1` ESP32 `arduino-cli` firmware compilation.)*
 
 ---
 

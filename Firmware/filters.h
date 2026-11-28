@@ -60,7 +60,7 @@ public:
    * @return Average Value
    */
   float average() const {
-    return sum_/count_;
+    return (count_ > 0) ? (sum_ / count_) : 0.0f;
   }
 };
 

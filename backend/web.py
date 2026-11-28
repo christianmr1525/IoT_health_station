@@ -236,8 +236,14 @@ def _make_handler(
 
             data = candidate.read_bytes()
             ctype, _ = mimetypes.guess_type(str(candidate))
+            resolved_ctype = ctype or "application/octet-stream"
+            if resolved_ctype.startswith("text/") or resolved_ctype in (
+                "application/javascript",
+                "image/svg+xml",
+            ):
+                resolved_ctype = f"{resolved_ctype}; charset=utf-8"
             self.send_response(HTTPStatus.OK.value)
-            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Type", resolved_ctype)
             self.send_header("Content-Length", str(len(data)))
             self._send_security_headers(no_store=False)
             self.end_headers()
@@ -450,6 +456,10 @@ def _make_handler(
             idem_key = (self.headers.get("Idempotency-Key") or "").strip()
             if idem_key and not _IDEM_KEY_RE.match(idem_key):
                 self._send_json({"error": "Invalid Idempotency-Key"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json({"error": "Transfer-Encoding not supported"}, HTTPStatus.LENGTH_REQUIRED)
                 return
 
             try:

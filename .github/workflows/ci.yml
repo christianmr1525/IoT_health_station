@@ -107,11 +107,11 @@ jobs:
 
       - name: Compile ESP32 firmware (USE_TLS=0 and USE_TLS=1)
         run: |
-          mkdir -p /tmp/IoT_health_station /tmp/IoT_health_station_tls
+          mkdir -p /tmp/IoT_health_station /tmp/tls/IoT_health_station
           cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/IoT_health_station/
           cp Firmware/config.example.h /tmp/IoT_health_station/config.h
           arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/IoT_health_station
 
-          cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/IoT_health_station_tls/
-          sed 's/#define USE_TLS 0/#define USE_TLS 1/' Firmware/config.example.h > /tmp/IoT_health_station_tls/config.h
-          arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/IoT_health_station_tls
+          cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/tls/IoT_health_station/
+          sed 's/#define USE_TLS 0/#define USE_TLS 1/' Firmware/config.example.h > /tmp/tls/IoT_health_station/config.h
+          arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/tls/IoT_health_station

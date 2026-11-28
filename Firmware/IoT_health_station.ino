@@ -314,7 +314,7 @@ static void maintainNetworkNonBlocking() {
   }
 
   unsigned long now = millis();
-  if (now < nextReconnectAttemptMs) {
+  if (nextReconnectAttemptMs != 0 && (long)(now - nextReconnectAttemptMs) < 0) {
     return;
   }
 
@@ -487,7 +487,11 @@ static void readDHT11() {
 }
 
 static void readMQ135() {
-  bool warmup = millis() < MQ135_WARMUP_MS;
+  static bool mqWarmupDone = false;
+  if (!mqWarmupDone && millis() >= MQ135_WARMUP_MS) {
+    mqWarmupDone = true;
+  }
+  bool warmup = !mqWarmupDone;
   bool mqOk = false;
   portENTER_CRITICAL(&stateMux);
   mqOk = sharedState.mq_ok;

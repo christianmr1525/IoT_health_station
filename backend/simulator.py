@@ -8,13 +8,14 @@ import logging
 import math
 import os
 import random
+import ssl
 import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Callable
 
-from backend.resilience import install_log_sanitizer
+from backend.resilience import install_log_sanitizer, read_secret_file
 
 LOGGER = logging.getLogger(__name__)
 
@@ -164,9 +165,12 @@ def main() -> int:
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="health-station-simulator")
     user = os.getenv("MQTT_USERNAME", "")
-    password = os.getenv("MQTT_PASSWORD", "")
+    password = read_secret_file("MQTT_PASSWORD", "MQTT_PASSWORD_FILE")
+    ca_certs = os.getenv("MQTT_CA_CERTS", "")
     if user:
         client.username_pw_set(user, password)
+    if ca_certs:
+        client.tls_set(ca_certs=ca_certs, tls_version=ssl.PROTOCOL_TLS_CLIENT)
     client.connect(args.broker, args.port, keepalive=60)
     client.loop_start()
 
