@@ -1,4 +1,4 @@
-name: CI
+name: CI & Security Checks
 
 on:
   push:
@@ -11,26 +11,49 @@ permissions:
 
 jobs:
   test:
+    name: Unit, Lint & Security Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@e797f83bcb11b83ae66e0230d6156d7c80228e7c # v6.0.0
         with:
           python-version: "3.12"
-      - name: Install dependencies & linter
+          cache: "pip"
+          cache-dependency-path: requirements.lock
+
+      - name: Install hash-verified dependencies & tools
         run: |
-          pip install -r requirements.txt
-          pip install ruff pip-audit
+          python -m pip install --upgrade pip
+          pip install --require-hashes -r requirements.lock
+          pip install --no-cache-dir ruff bandit pip-audit
+
       - name: Lint (ruff)
         run: ruff check backend tests
+
       - name: Compile check
         run: python -m compileall -q backend tests
+
       - name: Run unit & security tests
         run: python -m unittest discover -s tests -v
+
+      - name: Run Bandit SAST
+        run: bandit -r backend -x tests -ll -s B104 -q
+
       - name: Audit Python dependencies (pip-audit)
-        run: pip-audit -r requirements.txt
+        run: pip-audit -r requirements.lock
+
+  container-and-iac-scan:
+    name: Container, Secret & SBOM Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
       - name: Scan Docker & Compose config (Trivy)
-        uses: aquasecurity/trivy-action@v0.36.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "config"
           scan-ref: "."
@@ -39,12 +62,41 @@ jobs:
           exit-code: "1"
           ignore-unfixed: true
 
+      - name: Run Trivy secret scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          scanners: "secret"
+          format: "table"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
+          format: "cyclonedx"
+          output: "sbom.cdx.json"
+
+      - name: Upload CycloneDX SBOM artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom-cyclonedx
+          path: sbom.cdx.json
+          retention-days: 14
+
   firmware-compile:
+    name: ESP32 Firmware Compile (Non-TLS & TLS)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
       - name: Install Arduino CLI
-        uses: arduino/setup-arduino-cli@v2
+        uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
+
       - name: Install ESP32 core & sensor libraries
         run: |
           arduino-cli config init
@@ -52,9 +104,14 @@ jobs:
           arduino-cli core update-index
           arduino-cli core install esp32:esp32
           arduino-cli lib install "MQTT" "MQUnifiedsensor" "DHT sensor library" "MAX3010x Sensor Library" "LiquidCrystal"
-      - name: Compile ESP32 firmware sketch
+
+      - name: Compile ESP32 firmware (USE_TLS=0 and USE_TLS=1)
         run: |
-          mkdir -p /tmp/IoT_health_station
+          mkdir -p /tmp/IoT_health_station /tmp/tls/IoT_health_station
           cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/IoT_health_station/
           cp Firmware/config.example.h /tmp/IoT_health_station/config.h
           arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/IoT_health_station
+
+          cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/tls/IoT_health_station/
+          sed 's/#define USE_TLS 0/#define USE_TLS 1/' Firmware/config.example.h > /tmp/tls/IoT_health_station/config.h
+          arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/tls/IoT_health_station

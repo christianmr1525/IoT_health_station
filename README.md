@@ -39,7 +39,7 @@ flowchart TB
   MQ["Mosquitto MQTT (:1883 / :8883)\nhealth/devices/{id}/telemetry & status (LWT)"]
   VAL["Schema & Security Guard\nBounds · NaN · Anti-Spoof · DLQ"]
   CLIN["Clinical Alert Evaluator\nSpO2 / BPM / CO / Temp + Cooldown"]
-  DB["SQLite WAL Storage\ndevices · telemetry · alerts · dlq"]
+  DB["SQLite WAL Storage\ndevices · telemetry · alerts · dlq · audit_log"]
   WEB["Hardened HTTP + SSE Server (127.0.0.1:8095)\nCSP · CSRF · Idempotency-Key · /health · /metrics"]
 
   ESP -->|JSON QoS 1| MQ --> VAL --> CLIN --> DB
@@ -53,15 +53,22 @@ flowchart TB
 
 ```text
 IoT_health_station/
+├── .github/
+│   ├── workflows/ci.yml       # Ruff, Bandit, pip-audit, Trivy (config/secret/SBOM) & ESP32 TLS/non-TLS CI
+│   └── dependabot.yml         # Automated weekly updates for Actions, pip, and Docker
 ├── Firmware/                  # ESP32 DevKit V4 firmware (IoT_health_station.ino, filters.h, config.example.h)
 ├── backend/                   # Python 3.11+ ingestion pipeline, SQLite WAL storage, simulator & HTTP/SSE server
 │   └── static/                # Zero-CDN clinical instrument web UI (index.html, styles.css, app.js)
 ├── Hardware/                  # SolidWorks 3D CAD models & STL enclosure files
 ├── Photos/                    # Dashboard & physical prototype photos
-├── mosquitto/                 # Mosquitto broker config & topic ACLs
-├── tests/                     # Unit, clinical-safety, resilience & localhost-security tests
-├── Dockerfile                 # Non-root (UID 10001) container image
-├── docker-compose.yml         # Mosquitto + backend + optional simulator profile
+├── mosquitto/                 # Mosquitto dev & TLS prod configs (mosquitto.conf, mosquitto.prod.conf, acl)
+├── tests/                     # Unit, clinical-safety, resilience & security tests (26 tests)
+├── .env.example               # Environment variables template (retention, API key ring, proxy CIDRs, TLS)
+├── Dockerfile                 # Non-root (UID 10001) container image pinned by SHA-256 digest
+├── docker-compose.yml         # Sandboxed Mosquitto + backend + optional simulator profile
+├── Makefile                   # Common dev targets (install, demo, run, test, lint, up, down)
+├── pyproject.toml             # Ruff linter configuration
+├── requirements.lock          # Hash-verified Python dependency lockfile
 └── requirements.txt           # Runtime Python dependency (paho-mqtt)
 ```
 
@@ -78,7 +85,7 @@ IoT_health_station/
 Runs an in-process 3-station biomedical/environmental simulator, SQLite WAL storage, and the live SSE dashboard on `http://127.0.0.1:8095`:
 
 ```bash
-python -m pip install -r requirements.txt
+python -m pip install --require-hashes -r requirements.lock
 python -m backend.app --demo --open-browser
 ```
 *(On Windows, if `python` is not on PATH, use `py -3 -m ...`.)*
@@ -162,6 +169,7 @@ Open `http://127.0.0.1:8095` in your browser.
 | `/api/devices/{id}/history?minutes=60` | `GET` | Time-series history (`1..1440` minutes) |
 | `/api/alerts?include_acked=false` | `GET` | Active or historical clinical/environmental alerts |
 | `/api/alerts/{id}/ack` | `POST` | Acknowledge alert (requires `X-CSRF-Token`, `Content-Type: application/json`; supports `Idempotency-Key`) |
+| `/api/audit` | `GET` | Recent security & alert-acknowledgement audit events (`audit_log`) |
 | `/api/stream` | `GET` | Server-Sent Events (`snapshot`, `telemetry`, `alert`, `alert_ack`, `status`) |
 | `/health` | `GET` | Health status, MQTT connectivity, circuit-breaker state |
 | `/metrics` | `GET` | Prometheus `0.0.4` metrics exposition |
@@ -182,18 +190,19 @@ Open `http://127.0.0.1:8095` in your browser.
 
 ## Security & Testing
 
-- **Localhost & Browser Hardening**: Bound strictly to `127.0.0.1` by default, Host-header allowlist (anti-DNS-rebinding), strict `Origin` + `Sec-Fetch-Site: cross-site` + `X-CSRF-Token` checks on `POST`, strict `Content-Type: application/json` enforcement (`HTTP 415`), strict CSP (`script-src 'self'`), no wildcard CORS, path-traversal guards, per-IP `TokenBucketRateLimiter` (`HTTP 429`), and `Idempotency-Key` replay/409 protection.
-- **Ingestion & Container Hardening**: Regex-validated `device_id`, topic-to-payload anti-spoofing, 16 KB / depth-6 JSON guard, `NaN`/`Infinity` and prototype-pollution key rejection, Dead-Letter Queue (`dlq`), SQLite WAL parameterized queries, `_LogSanitizingFilter`, and non-root `UID 10001` `read_only` Docker containers.
+- **Localhost & Browser Hardening**: Bound strictly to `127.0.0.1` by default, Host-header allowlist (anti-DNS-rebinding), strict `Origin` + `Sec-Fetch-Site: cross-site` + `X-CSRF-Token` checks on `POST`, strict `Content-Type: application/json` (`HTTP 415`), `405` on unsupported HTTP methods, strict CSP (`script-src 'self'`), `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy`, no wildcard CORS, path-traversal guards, anti-Slowloris socket timeouts + bounded connection semaphore, per-IP `TokenBucketRateLimiter` (`HTTP 429`), per-IP SSE stream quota (`max_per_ip=8`), CSV formula-injection sanitization, and `Idempotency-Key` format/replay/409 protection.
+- **Ingestion, Audit & Container Hardening**: Regex-validated `device_id`, topic-to-payload anti-spoofing, 16 KB / depth-6 JSON guard, `NaN`/`Infinity` and prototype-pollution key rejection, bounded Dead-Letter Queue (`dlq`) and SQLite `audit_log`, automatic telemetry retention pruning, `paho-mqtt` `manual_ack` (never acking transient storage failures), `_LogSanitizingFilter` (including `Exception` args), `CircuitBreaker` single-probe `HALF_OPEN`, `MQTT_PASSWORD_FILE` + `MQTT_REQUIRE_TLS`, and non-root `UID 10001` `read_only` Docker containers (`cap_drop: [ALL]`, `pids_limit: 128`, `internal: true` network).
+- **Supply Chain & CI/CD**: Hash-verified `requirements.lock`, SHA-256 pinned `Dockerfile` base image, 40-char SHA-pinned GitHub Actions, `.github/dependabot.yml`, `Bandit` SAST, `pip-audit`, Trivy config + secret scans, CycloneDX SBOM artifacts, and dual `USE_TLS=0` / `USE_TLS=1` ESP32 firmware CI builds.
 - **Before Exposing Beyond `localhost` (LAN / Cloud Checklist)**:
-  1. Place the dashboard behind HTTPS + authentication (OIDC/JWT or reverse-proxy auth) — never expose unauthenticated health metrics on a network.
-  2. In `mosquitto/mosquitto.conf`, set `allow_anonymous false`, configure `password_file` + `mosquitto/acl`, and enable TLS on `:8883`.
+  1. Place the dashboard behind HTTPS and enable `HEALTH_API_KEYS` (zero-downtime key rotation) + `TRUSTED_PROXY_CIDRS` (see [.env.example](.env.example)).
+  2. Use [mosquitto/mosquitto.prod.conf](mosquitto/mosquitto.prod.conf) (`allow_anonymous false`, `password_file`, `mosquitto/acl`, TLS `:8883`) and set `MQTT_REQUIRE_TLS=true`.
   3. Set `USE_TLS 1` and `MQTT_BROKER_PORT 8883` in `Firmware/config.h` with your broker CA certificate.
 
 ```bash
 python -m unittest discover -s tests -v
 # Or using Makefile: make test / make lint / make demo
 ```
-*(14/14 unit, clinical-safety, resilience & localhost-security tests passing; GitHub Actions runs `ruff`, `compileall`, `unittest`, `pip-audit`, `Trivy`, and ESP32 `arduino-cli` firmware compilation.)*
+*(26/26 unit, clinical-safety, resilience & security tests passing; GitHub Actions runs `ruff`, `compileall`, `unittest`, `Bandit` SAST, `pip-audit`, `Trivy` config/secret/CycloneDX SBOM scans, and dual `USE_TLS=0` / `USE_TLS=1` ESP32 `arduino-cli` firmware compilation.)*
 
 ---
 

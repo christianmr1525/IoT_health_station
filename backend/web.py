@@ -9,6 +9,7 @@ import mimetypes
 import queue
 import re
 import secrets
+import threading
 import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -19,16 +20,27 @@ from urllib.parse import parse_qs, urlparse
 from backend import __version__
 from backend.clinical import WELLNESS_DISCLAIMER
 from backend.pipeline import TelemetryPipeline
-from backend.resilience import IdempotencyOutcome, IdempotencyStore, TokenBucketRateLimiter
+from backend.resilience import (
+    IdempotencyOutcome,
+    IdempotencyStore,
+    IPNetwork,
+    TokenBucketRateLimiter,
+    extract_api_key,
+    resolve_client_ip,
+    sanitize_log_value,
+    verify_api_key_ring,
+)
 from backend.schema import DEVICE_ID_RE
 
 LOGGER = logging.getLogger(__name__)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAX_POST_BODY_BYTES = 16 * 1024
+MAX_CONCURRENT_CONNECTIONS = 128
 
 _HISTORY_PATH_RE = re.compile(r"\A/api/devices/([A-Za-z0-9._-]{1,64})/history\Z")
 _ACK_PATH_RE = re.compile(r"\A/api/alerts/(\d{1,12})/ack\Z")
+_IDEM_KEY_RE = re.compile(r"\A[A-Za-z0-9._:-]{1,128}\Z")
 
 _SECURITY_CSP = (
     "default-src 'self'; "
@@ -45,6 +57,26 @@ class _QuietThreadingHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
+    def __init__(self, server_address: tuple[str, int], RequestHandlerClass: type[BaseHTTPRequestHandler]) -> None:
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNECTIONS)
+        super().__init__(server_address, RequestHandlerClass)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
 
 def _make_handler(
     pipeline: TelemetryPipeline,
@@ -57,24 +89,43 @@ def _make_handler(
     csrf_token: str,
     rate_limiter: TokenBucketRateLimiter,
     idempotency: IdempotencyStore,
+    api_key_ring: dict[str, str],
+    trusted_proxies: tuple[IPNetwork, ...],
 ) -> type[BaseHTTPRequestHandler]:
     static_root = STATIC_DIR.resolve()
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
 
     class HealthWebHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 10.0
 
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             LOGGER.debug("HTTP %s - %s", self.client_address[0], format % args)
 
         def _client_ip(self) -> str:
-            return str(self.client_address[0])
+            return resolve_client_ip(str(self.client_address[0]), self.headers, trusted_proxies)
+
+        def _audit(self, *, event_type: str, actor: str, resource: str, outcome: str, detail: str = "") -> None:
+            try:
+                pipeline.storage.record_audit(
+                    event_type=event_type,
+                    actor=actor,
+                    client_ip=self._client_ip(),
+                    resource=resource,
+                    outcome=outcome,
+                    detail=detail,
+                )
+            except Exception:
+                pass
 
         def _send_security_headers(self, *, no_store: bool = False) -> None:
             self.send_header("Content-Security-Policy", _SECURITY_CSP)
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "strict-origin-when-cross-origin")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
             if no_store:
                 self.send_header("Cache-Control", "no-store")
 
@@ -110,9 +161,11 @@ def _make_handler(
             self.end_headers()
             self.wfile.write(body)
 
-        def _guard_request(self, *, require_csrf: bool = False) -> bool:
+        def _guard_request(self, *, require_csrf: bool = False, require_auth: bool = False) -> bool:
+            req_path = urlparse(self.path).path
             host = (self.headers.get("Host") or "").strip().lower()
             if host not in allowed_hosts:
+                self._audit(event_type="host_reject", actor="anonymous", resource=req_path, outcome="403", detail=host)
                 self._send_json({"error": "Invalid Host header"}, HTTPStatus.FORBIDDEN)
                 return False
 
@@ -125,19 +178,51 @@ def _make_handler(
                 )
                 return False
 
+            if require_auth and api_key_ring:
+                matched_key = verify_api_key_ring(extract_api_key(self.headers), api_key_ring)
+                if matched_key is None:
+                    self._audit(event_type="auth_reject", actor="anonymous", resource=req_path, outcome="401")
+                    self._send_json(
+                        {"error": "Unauthorized"},
+                        HTTPStatus.UNAUTHORIZED,
+                        extra_headers={"WWW-Authenticate": "Bearer"},
+                    )
+                    return False
+
             if require_csrf:
                 sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 if sec_fetch_site == "cross-site":
+                    self._audit(
+                        event_type="csrf_reject",
+                        actor="anonymous",
+                        resource=req_path,
+                        outcome="403",
+                        detail="cross-site",
+                    )
                     self._send_json({"error": "Cross-site POST rejected"}, HTTPStatus.FORBIDDEN)
                     return False
 
                 origin = (self.headers.get("Origin") or "").strip().lower()
                 if origin and origin not in allowed_origins:
+                    self._audit(
+                        event_type="csrf_reject",
+                        actor="anonymous",
+                        resource=req_path,
+                        outcome="403",
+                        detail=origin,
+                    )
                     self._send_json({"error": "Cross-origin POST rejected"}, HTTPStatus.FORBIDDEN)
                     return False
 
                 supplied = (self.headers.get("X-CSRF-Token") or "").strip()
                 if not supplied or not hmac.compare_digest(supplied, csrf_token):
+                    self._audit(
+                        event_type="csrf_reject",
+                        actor="anonymous",
+                        resource=req_path,
+                        outcome="403",
+                        detail="bad_csrf",
+                    )
                     self._send_json({"error": "Missing or invalid X-CSRF-Token"}, HTTPStatus.FORBIDDEN)
                     return False
             return True
@@ -151,25 +236,38 @@ def _make_handler(
 
             data = candidate.read_bytes()
             ctype, _ = mimetypes.guess_type(str(candidate))
+            resolved_ctype = ctype or "application/octet-stream"
+            if resolved_ctype.startswith("text/") or resolved_ctype in (
+                "application/javascript",
+                "image/svg+xml",
+            ):
+                resolved_ctype = f"{resolved_ctype}; charset=utf-8"
             self.send_response(HTTPStatus.OK.value)
-            self.send_header("Content-Type", f"{ctype or 'application/octet-stream'}; charset=utf-8")
+            self.send_header("Content-Type", resolved_ctype)
             self.send_header("Content-Length", str(len(data)))
             self._send_security_headers(no_store=False)
             self.end_headers()
             self.wfile.write(data)
 
         def _handle_sse(self) -> None:
-            sub_q = pipeline.sse.subscribe()
+            sub_q, limit_reason = pipeline.sse.subscribe_with_reason(self._client_ip())
             if sub_q is None:
-                self._send_json({"error": "Too many stream subscribers"}, HTTPStatus.SERVICE_UNAVAILABLE)
+                if limit_reason == "ip_limit":
+                    self._audit(event_type="sse_quota", actor="anonymous", resource="/api/stream", outcome="429")
+                    self._send_json(
+                        {"error": "Too many concurrent streams for client IP"},
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                    )
+                else:
+                    self._send_json({"error": "Too many stream subscribers"}, HTTPStatus.SERVICE_UNAVAILABLE)
                 return
 
             self.send_response(HTTPStatus.OK.value)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-store")
             self.send_header("Connection", "keep-alive")
             self._send_security_headers(no_store=True)
             self.end_headers()
+            self.connection.settimeout(60.0)
 
             try:
                 snapshot = pipeline.storage.get_snapshot()
@@ -191,11 +289,12 @@ def _make_handler(
                 pipeline.sse.unsubscribe(sub_q)
 
         def do_GET(self) -> None:  # noqa: N802
-            if not self._guard_request(require_csrf=False):
-                return
-
             parsed = urlparse(self.path)
             path = parsed.path
+            needs_auth = path.startswith("/api/") or path == "/metrics"
+            if not self._guard_request(require_csrf=False, require_auth=needs_auth):
+                return
+
             query = parse_qs(parsed.query)
 
             if path == "/" or path == "/index.html":
@@ -248,6 +347,15 @@ def _make_handler(
                 self._send_json({"alerts": alerts})
                 return
 
+            if path == "/api/audit":
+                try:
+                    limit = int((query.get("limit") or ["100"])[0])
+                except ValueError:
+                    self._send_json({"error": "Invalid limit parameter"}, HTTPStatus.BAD_REQUEST)
+                    return
+                self._send_json({"events": pipeline.storage.get_audit_log(limit=limit)})
+                return
+
             if path == "/api/stream":
                 self._handle_sse()
                 return
@@ -293,8 +401,42 @@ def _make_handler(
 
             self._send_json({"error": "Not found"}, HTTPStatus.NOT_FOUND)
 
+        def do_HEAD(self) -> None:  # noqa: N802
+            if not self._guard_request(require_csrf=False, require_auth=False):
+                return
+            path = urlparse(self.path).path
+            if path in ("/", "/index.html", "/health"):
+                self.send_response(HTTPStatus.OK.value)
+                self._send_security_headers(no_store=(path == "/health"))
+                self.end_headers()
+                return
+            self.send_response(HTTPStatus.NOT_FOUND.value)
+            self._send_security_headers(no_store=True)
+            self.end_headers()
+
+        def _method_not_allowed(self) -> None:
+            if not self._guard_request(require_csrf=False, require_auth=False):
+                return
+            self._send_json(
+                {"error": "Method not allowed"},
+                HTTPStatus.METHOD_NOT_ALLOWED,
+                extra_headers={"Allow": "GET, HEAD, POST"},
+            )
+
+        def do_PUT(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def do_PATCH(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self._method_not_allowed()
+
         def do_POST(self) -> None:  # noqa: N802
-            if not self._guard_request(require_csrf=True):
+            if not self._guard_request(require_csrf=True, require_auth=True):
                 return
 
             path = urlparse(self.path).path
@@ -309,6 +451,15 @@ def _make_handler(
                     {"error": "Content-Type must be application/json"},
                     HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
                 )
+                return
+
+            idem_key = (self.headers.get("Idempotency-Key") or "").strip()
+            if idem_key and not _IDEM_KEY_RE.match(idem_key):
+                self._send_json({"error": "Invalid Idempotency-Key"}, HTTPStatus.BAD_REQUEST)
+                return
+
+            if self.headers.get("Transfer-Encoding"):
+                self._send_json({"error": "Transfer-Encoding not supported"}, HTTPStatus.LENGTH_REQUIRED)
                 return
 
             try:
@@ -330,9 +481,8 @@ def _make_handler(
                 self._send_json({"error": "JSON body must be an object"}, HTTPStatus.BAD_REQUEST)
                 return
 
-            actor = str(body_obj.get("actor", "operator"))[:64]
+            actor = sanitize_log_value(body_obj.get("actor", "operator")).strip()[:64] or "operator"
             alert_id = int(ack_match.group(1))
-            idem_key = (self.headers.get("Idempotency-Key") or "").strip()
 
             if idem_key:
                 payload_hash = idempotency.hash_request(f"ack:{alert_id}", {"actor": actor})
@@ -361,6 +511,7 @@ def _make_handler(
                 idem_hash = idempotency.hash_request(f"ack:{alert_id}", {"actor": actor})
                 idempotency.store(idem_key, idem_hash, 200, resp_payload)
 
+            self._audit(event_type="alert_ack", actor=actor, resource=path, outcome="200")
             pipeline.sse.publish("alert_ack", updated)
             self._send_json(resp_payload, HTTPStatus.OK)
 
@@ -376,11 +527,14 @@ def create_web_server(
     mqtt_connected_fn: Callable[[], bool] | None = None,
     extra_allowed_hosts: set[str] | None = None,
     rate_limiter: TokenBucketRateLimiter | None = None,
+    api_key_ring: dict[str, str] | None = None,
+    trusted_proxies: tuple[IPNetwork, ...] = (),
 ) -> tuple[ThreadingHTTPServer, str, int]:
     """Create the hardened HTTP server (pass `port=0` in tests for an ephemeral port)."""
     csrf_token = secrets.token_urlsafe(24)
     limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=20.0, burst=60)
     idem = IdempotencyStore(ttl_sec=300.0)
+    key_ring = dict(api_key_ring) if api_key_ring else {}
 
     server = _QuietThreadingHTTPServer((bind_host, port), BaseHTTPRequestHandler)
     actual_port = int(server.server_address[1])
@@ -404,5 +558,7 @@ def create_web_server(
         csrf_token=csrf_token,
         rate_limiter=limiter,
         idempotency=idem,
+        api_key_ring=key_ring,
+        trusted_proxies=trusted_proxies,
     )
     return server, csrf_token, actual_port

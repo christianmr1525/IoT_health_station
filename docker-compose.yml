@@ -1,6 +1,6 @@
 services:
   mosquitto:
-    image: eclipse-mosquitto:2.0
+    image: eclipse-mosquitto:2.0.20
     container_name: health-mosquitto
     restart: unless-stopped
     ports:
@@ -10,6 +10,12 @@ services:
       - ./mosquitto/acl:/mosquitto/config/acl:ro
       - mosquitto_data:/mosquitto/data
       - mosquitto_log:/mosquitto/log
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    networks:
+      - health-internal
+      - health-edge
     healthcheck:
       test: ["CMD", "mosquitto_pub", "-t", "healthcheck/ping", "-m", "ok", "-h", "localhost"]
       interval: 15s
@@ -29,19 +35,32 @@ services:
       HEALTH_BIND_HOST: 0.0.0.0
       HEALTH_PORT: 8095
       HEALTH_DB_PATH: /app/data/health_station.db
+      HEALTH_RETENTION_DAYS: ${HEALTH_RETENTION_DAYS:-30}
+      HEALTH_API_KEYS: ${HEALTH_API_KEYS:-}
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       MQTT_HOST: mosquitto
       MQTT_PORT: 1883
       MQTT_USERNAME: ${MQTT_USERNAME:-}
       MQTT_PASSWORD: ${MQTT_PASSWORD:-}
+      MQTT_PASSWORD_FILE: ${MQTT_PASSWORD_FILE:-}
+      MQTT_REQUIRE_TLS: ${MQTT_REQUIRE_TLS:-false}
       ALERT_COOLDOWN_SEC: ${ALERT_COOLDOWN_SEC:-60}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     volumes:
       - health_data:/app/data
+    cap_drop:
+      - ALL
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:size=32m,noexec,nosuid,nodev
+    pids_limit: 128
+    cpus: "1.0"
+    mem_limit: 256m
     security_opt:
       - no-new-privileges:true
+    networks:
+      - health-internal
+      - health-edge
 
   health-simulator:
     build: .
@@ -59,9 +78,25 @@ services:
       SIM_INTERVAL_SEC: ${SIM_INTERVAL_SEC:-2.0}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
     command: ["python", "-m", "backend.simulator"]
+    cap_drop:
+      - ALL
     read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    pids_limit: 128
+    cpus: "0.5"
+    mem_limit: 128m
     security_opt:
       - no-new-privileges:true
+    networks:
+      - health-internal
+
+networks:
+  health-internal:
+    driver: bridge
+    internal: true
+  health-edge:
+    driver: bridge
 
 volumes:
   mosquitto_data:

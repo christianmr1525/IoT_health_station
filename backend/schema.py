@@ -30,6 +30,7 @@ PHYSICAL_BOUNDS: dict[str, tuple[float, float]] = {
 ALLOWED_TOP_KEYS = frozenset(
     {"device_id", "seq", "uptime_ms", "timestamp", "metrics", "sensor_status"}
 )
+ALLOWED_STATUS_KEYS = frozenset({"device_id", "status"})
 ALLOWED_STATUS_VALUES = frozenset({"online", "offline"})
 
 
@@ -213,6 +214,9 @@ def validate_status_payload(
 ) -> tuple[str, str]:
     """Validate an MQTT LWT/online status message, returning `(device_id, status)`."""
     data = parse_json_strict(raw_payload)
+    extra_keys = set(data.keys()) - ALLOWED_STATUS_KEYS
+    if extra_keys:
+        raise TelemetryValidationError(f"Unexpected status keys: {sorted(extra_keys)}")
     device_id = validate_device_id(data.get("device_id"))
     if expected_device_id is not None and device_id != expected_device_id:
         raise TelemetryValidationError("Topic device_id mismatch on status payload")
