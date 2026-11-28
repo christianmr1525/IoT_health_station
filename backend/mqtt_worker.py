@@ -11,10 +11,12 @@ import threading
 import paho.mqtt.client as mqtt
 
 from backend.pipeline import TelemetryPipeline
+from backend.resilience import read_secret_file
 
 LOGGER = logging.getLogger(__name__)
 
 _TOPIC_RE = re.compile(r"\Ahealth/devices/([A-Za-z0-9._-]{1,64})/(telemetry|status)\Z")
+_LOCAL_BROKERS = frozenset({"localhost", "127.0.0.1", "::1", "mosquitto"})
 
 
 class HealthMQTTWorker:
@@ -29,14 +31,24 @@ class HealthMQTTWorker:
         username: str = "",
         password: str = "",
         ca_certs: str = "",
+        require_tls: bool = False,
         client_id: str = "health-station-backend",
     ) -> None:
+        if require_tls and not ca_certs:
+            raise ValueError("MQTT_REQUIRE_TLS=true requires MQTT_CA_CERTS to be configured")
+        if username and not ca_certs and broker_host.strip().lower() not in _LOCAL_BROKERS:
+            LOGGER.warning(
+                "MQTT credentials configured for non-local broker %s without TLS (MQTT_CA_CERTS unset)",
+                broker_host,
+            )
+
         self.pipeline = pipeline
         self.broker_host = broker_host
         self.broker_port = int(broker_port)
         self.username = username
         self.password = password
         self.ca_certs = ca_certs
+        self.require_tls = bool(require_tls)
         self.client_id = client_id
         self.connected = False
         self._lock = threading.Lock()
@@ -80,18 +92,25 @@ class HealthMQTTWorker:
 
         topic_device_id, kind = match.group(1), match.group(2)
         if kind == "telemetry":
-            self.pipeline.ingest_telemetry(
+            outcome, _ = self.pipeline.ingest_telemetry_ex(
                 msg.payload,
                 topic=msg.topic,
                 expected_device_id=topic_device_id,
             )
         else:
-            self.pipeline.ingest_status(
+            outcome = self.pipeline.ingest_status_ex(
                 msg.payload,
                 topic=msg.topic,
                 expected_device_id=topic_device_id,
             )
-        client.ack(msg.mid)
+        if outcome in ("ok", "dlq"):
+            client.ack(msg.mid)
+        else:
+            LOGGER.warning(
+                "Skipping MQTT ack for mid=%s on topic=%s due to transient storage error",
+                msg.mid,
+                msg.topic,
+            )
 
     def start(self) -> None:
         self._client.connect_async(self.broker_host, self.broker_port, keepalive=60)
@@ -106,11 +125,13 @@ class HealthMQTTWorker:
 
     @classmethod
     def from_env(cls, pipeline: TelemetryPipeline) -> "HealthMQTTWorker":
+        require_tls = os.getenv("MQTT_REQUIRE_TLS", "").strip().lower() in {"1", "true", "yes"}
         return cls(
             pipeline,
             broker_host=os.getenv("MQTT_HOST", "localhost"),
             broker_port=int(os.getenv("MQTT_PORT", "1883")),
             username=os.getenv("MQTT_USERNAME", ""),
-            password=os.getenv("MQTT_PASSWORD", ""),
+            password=read_secret_file("MQTT_PASSWORD", "MQTT_PASSWORD_FILE"),
             ca_certs=os.getenv("MQTT_CA_CERTS", ""),
+            require_tls=require_tls,
         )

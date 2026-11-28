@@ -15,6 +15,8 @@
 
 #include <WiFi.h>
 #include <WiFiMulti.h>
+#include "config.h"
+#include "filters.h"
 #if USE_TLS
 #include <WiFiClientSecure.h>
 #endif
@@ -26,9 +28,6 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
-
-#include "filters.h"
-#include "config.h"
 
 // ---------------------------- HARDWARE CONSTANTS ----------------------------
 #define BOARD_NAME "ESP-32"

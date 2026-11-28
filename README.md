@@ -162,6 +162,7 @@ Open `http://127.0.0.1:8095` in your browser.
 | `/api/devices/{id}/history?minutes=60` | `GET` | Time-series history (`1..1440` minutes) |
 | `/api/alerts?include_acked=false` | `GET` | Active or historical clinical/environmental alerts |
 | `/api/alerts/{id}/ack` | `POST` | Acknowledge alert (requires `X-CSRF-Token`, `Content-Type: application/json`; supports `Idempotency-Key`) |
+| `/api/audit` | `GET` | Recent security & alert-acknowledgement audit events (`audit_log`) |
 | `/api/stream` | `GET` | Server-Sent Events (`snapshot`, `telemetry`, `alert`, `alert_ack`, `status`) |
 | `/health` | `GET` | Health status, MQTT connectivity, circuit-breaker state |
 | `/metrics` | `GET` | Prometheus `0.0.4` metrics exposition |
@@ -182,11 +183,12 @@ Open `http://127.0.0.1:8095` in your browser.
 
 ## Security & Testing
 
-- **Localhost & Browser Hardening**: Bound strictly to `127.0.0.1` by default, Host-header allowlist (anti-DNS-rebinding), strict `Origin` + `Sec-Fetch-Site: cross-site` + `X-CSRF-Token` checks on `POST`, strict `Content-Type: application/json` enforcement (`HTTP 415`), strict CSP (`script-src 'self'`), no wildcard CORS, path-traversal guards, per-IP `TokenBucketRateLimiter` (`HTTP 429`), and `Idempotency-Key` replay/409 protection.
-- **Ingestion & Container Hardening**: Regex-validated `device_id`, topic-to-payload anti-spoofing, 16 KB / depth-6 JSON guard, `NaN`/`Infinity` and prototype-pollution key rejection, Dead-Letter Queue (`dlq`), SQLite WAL parameterized queries, `_LogSanitizingFilter`, and non-root `UID 10001` `read_only` Docker containers.
+- **Localhost & Browser Hardening**: Bound strictly to `127.0.0.1` by default, Host-header allowlist (anti-DNS-rebinding), strict `Origin` + `Sec-Fetch-Site: cross-site` + `X-CSRF-Token` checks on `POST`, strict `Content-Type: application/json` (`HTTP 415`), `405` on unsupported HTTP methods, strict CSP (`script-src 'self'`), `Cross-Origin-Resource-Policy: same-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy`, no wildcard CORS, path-traversal guards, anti-Slowloris socket timeouts + bounded connection semaphore, per-IP `TokenBucketRateLimiter` (`HTTP 429`), per-IP SSE stream quota (`max_per_ip=8`), CSV formula-injection sanitization, and `Idempotency-Key` format/replay/409 protection.
+- **Ingestion, Audit & Container Hardening**: Regex-validated `device_id`, topic-to-payload anti-spoofing, 16 KB / depth-6 JSON guard, `NaN`/`Infinity` and prototype-pollution key rejection, bounded Dead-Letter Queue (`dlq`) and SQLite `audit_log`, automatic telemetry retention pruning, `paho-mqtt` `manual_ack` (never acking transient storage failures), `_LogSanitizingFilter` (including `Exception` args), `CircuitBreaker` single-probe `HALF_OPEN`, `MQTT_PASSWORD_FILE` + `MQTT_REQUIRE_TLS`, and non-root `UID 10001` `read_only` Docker containers (`cap_drop: [ALL]`, `pids_limit: 128`, `internal: true` network).
+- **Supply Chain & CI/CD**: Hash-verified `requirements.lock`, SHA-256 pinned `Dockerfile` base image, 40-char SHA-pinned GitHub Actions, `.github/dependabot.yml`, `Bandit` SAST, `pip-audit`, Trivy config + secret scans, CycloneDX SBOM artifacts, and dual `USE_TLS=0` / `USE_TLS=1` ESP32 firmware CI builds.
 - **Before Exposing Beyond `localhost` (LAN / Cloud Checklist)**:
-  1. Place the dashboard behind HTTPS + authentication (OIDC/JWT or reverse-proxy auth) — never expose unauthenticated health metrics on a network.
-  2. In `mosquitto/mosquitto.conf`, set `allow_anonymous false`, configure `password_file` + `mosquitto/acl`, and enable TLS on `:8883`.
+  1. Place the dashboard behind HTTPS and enable `HEALTH_API_KEYS` (zero-downtime key rotation) + `TRUSTED_PROXY_CIDRS` (see [.env.example](.env.example)).
+  2. Use [mosquitto/mosquitto.prod.conf](mosquitto/mosquitto.prod.conf) (`allow_anonymous false`, `password_file`, `mosquitto/acl`, TLS `:8883`) and set `MQTT_REQUIRE_TLS=true`.
   3. Set `USE_TLS 1` and `MQTT_BROKER_PORT 8883` in `Firmware/config.h` with your broker CA certificate.
 
 ```bash

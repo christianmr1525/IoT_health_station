@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from backend.clinical import ClinicalFinding
+from backend.resilience import sanitize_log_value
 from backend.schema import NormalizedTelemetry
 
 _SCHEMA_SQL = """
@@ -69,14 +71,39 @@ CREATE TABLE IF NOT EXISTS dlq (
     payload_preview TEXT NOT NULL,
     received_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS audit_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    client_ip TEXT NOT NULL,
+    resource TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_audit_log_time
+    ON audit_log(id DESC);
 """
 
 
 class SQLiteStorage:
     """Thread-safe SQLite WAL repository with parameterized queries."""
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        max_dlq_rows: int = 2000,
+        max_audit_rows: int = 5000,
+        retention_days: int = 30,
+    ) -> None:
         self.db_path = str(db_path)
+        self.max_dlq_rows = max(1, int(max_dlq_rows))
+        self.max_audit_rows = max(1, int(max_audit_rows))
+        self.retention_days = max(1, int(retention_days))
+        self._write_count = 0
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -85,6 +112,11 @@ class SQLiteStorage:
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
             self._conn.commit()
+        if os.name != "nt" and self.db_path != ":memory:":
+            try:
+                os.chmod(self.db_path, 0o600)
+            except OSError:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -199,6 +231,11 @@ class SQLiteStorage:
                     }
                 )
 
+            self._write_count += 1
+            if self._write_count % 500 == 0:
+                cutoff_iso = (datetime.now(timezone.utc) - timedelta(days=self.retention_days)).isoformat()
+                cur.execute("DELETE FROM telemetry WHERE recorded_at < ?", (cutoff_iso,))
+
             self._conn.commit()
 
         return created_alerts
@@ -234,7 +271,65 @@ class SQLiteStorage:
                     now_iso,
                 ),
             )
+            self._conn.execute(
+                "DELETE FROM dlq WHERE id NOT IN (SELECT id FROM dlq ORDER BY id DESC LIMIT ?)",
+                (self.max_dlq_rows,),
+            )
             self._conn.commit()
+
+    def record_audit(
+        self,
+        *,
+        event_type: str,
+        actor: str,
+        client_ip: str,
+        resource: str,
+        outcome: str,
+        detail: str = "",
+    ) -> None:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_log (event_type, actor, client_ip, resource, outcome, detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sanitize_log_value(event_type)[:64],
+                    sanitize_log_value(actor)[:64],
+                    sanitize_log_value(client_ip)[:64],
+                    sanitize_log_value(resource)[:128],
+                    sanitize_log_value(outcome)[:32],
+                    sanitize_log_value(detail)[:256],
+                    now_iso,
+                ),
+            )
+            self._conn.execute(
+                "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
+                (self.max_audit_rows,),
+            )
+            self._conn.commit()
+
+    def get_audit_log(self, limit: int = 100) -> list[dict[str, Any]]:
+        safe_limit = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
+                (safe_limit,),
+            ).fetchall()
+        return [
+            {
+                "id": r["id"],
+                "event_type": r["event_type"],
+                "actor": r["actor"],
+                "client_ip": r["client_ip"],
+                "resource": r["resource"],
+                "outcome": r["outcome"],
+                "detail": r["detail"],
+                "created_at": r["created_at"],
+            }
+            for r in rows
+        ]
 
     def get_snapshot(self, *, stale_after_sec: float = 45.0) -> dict[str, Any]:
         now = datetime.now(timezone.utc)

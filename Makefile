@@ -15,7 +15,7 @@ help:
 	@echo "  make clean    Remove caches and temporary databases"
 
 install:
-	$(PYTHON) -m pip install -r requirements.txt
+	$(PYTHON) -m pip install --require-hashes -r requirements.lock
 
 demo:
 	$(PYTHON) -m backend.app --demo --port $(PORT) --open-browser

@@ -12,7 +12,11 @@ import webbrowser
 from backend.clinical import ClinicalAlertEvaluator
 from backend.mqtt_worker import HealthMQTTWorker
 from backend.pipeline import TelemetryPipeline
-from backend.resilience import install_log_sanitizer
+from backend.resilience import (
+    install_log_sanitizer,
+    parse_api_keys,
+    parse_trusted_proxy_networks,
+)
 from backend.simulator import run_inprocess_simulator
 from backend.storage import SQLiteStorage
 from backend.web import create_web_server
@@ -39,9 +43,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--open-browser", action="store_true", help="Open dashboard in default browser")
     args = parser.parse_args(argv)
 
-    storage = SQLiteStorage(args.db)
+    retention_days = int(os.getenv("HEALTH_RETENTION_DAYS", "30"))
+    storage = SQLiteStorage(args.db, retention_days=retention_days)
     evaluator = ClinicalAlertEvaluator(cooldown_sec=float(os.getenv("ALERT_COOLDOWN_SEC", "60")))
     pipeline = TelemetryPipeline(storage=storage, evaluator=evaluator)
+    api_key_ring = parse_api_keys(
+        single_key=os.getenv("HEALTH_API_KEY", ""),
+        multi_keys_raw=os.getenv("HEALTH_API_KEYS", ""),
+    )
+    trusted_proxies = parse_trusted_proxy_networks(os.getenv("TRUSTED_PROXY_CIDRS", ""))
 
     stop_event = threading.Event()
     sim_thread: threading.Thread | None = None
@@ -77,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         port=args.port,
         demo_mode=args.demo,
         mqtt_connected_fn=mqtt_connected_fn,
+        api_key_ring=api_key_ring,
+        trusted_proxies=trusted_proxies,
     )
 
     def _handle_sig(_signum, _frame) -> None:

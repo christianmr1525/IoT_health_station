@@ -650,7 +650,10 @@
     const cols = ["recorded_at", "bpm", "spo2_pct", "temperature_c", "humidity_pct", "air_quality_ppm", "signal_quality"];
     const escapeCsv = (val) => {
       if (val === null || val === undefined) return "";
-      const s = String(val);
+      let s = String(val);
+      if (typeof val !== "number" && /^[=+\-@\t\r]/.test(s)) {
+        s = `'${s}`;
+      }
       return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const lines = [cols.join(",")];

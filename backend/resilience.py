@@ -3,36 +3,47 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import ipaddress
 import json
 import logging
+import os
 import re
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import Any
 
-_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+_KEY_ID_RE = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
+
+
+def sanitize_log_value(val: Any) -> str:
+    """Escape ASCII control characters (CRLF, ANSI ESC, NUL) to prevent log injection."""
+    return _CONTROL_CHARS_RE.sub(lambda m: f"\\x{ord(m.group(0)):02x}", str(val))
 
 
 class _LogSanitizingFilter(logging.Filter):
-    """Strip CR/LF and terminal control characters to mitigate CRLF/log injection."""
+    """Strip CR/LF and terminal control characters across messages and non-numeric args."""
+
+    @staticmethod
+    def _sanitize_arg(arg: Any) -> Any:
+        if arg is None or isinstance(arg, (bool, int, float)):
+            return arg
+        return sanitize_log_value(arg)
 
     def filter(self, record: logging.LogRecord) -> bool:
         if isinstance(record.msg, str):
-            record.msg = _CONTROL_CHARS_RE.sub(" ", record.msg)
+            record.msg = sanitize_log_value(record.msg)
         if record.args:
             if isinstance(record.args, dict):
-                record.args = {
-                    k: _CONTROL_CHARS_RE.sub(" ", v) if isinstance(v, str) else v
-                    for k, v in record.args.items()
-                }
+                record.args = {k: self._sanitize_arg(v) for k, v in record.args.items()}
             elif isinstance(record.args, tuple):
-                record.args = tuple(
-                    _CONTROL_CHARS_RE.sub(" ", a) if isinstance(a, str) else a
-                    for a in record.args
-                )
+                record.args = tuple(self._sanitize_arg(a) for a in record.args)
         return True
 
 
@@ -96,14 +107,17 @@ class CircuitBreaker:
         name: str,
         failure_threshold: int = 5,
         recovery_timeout_sec: float = 15.0,
+        half_open_max_calls: int = 1,
     ) -> None:
         self.name = name
         self.failure_threshold = max(1, int(failure_threshold))
         self.recovery_timeout_sec = max(0.1, float(recovery_timeout_sec))
+        self.half_open_max_calls = max(1, int(half_open_max_calls))
         self._lock = threading.Lock()
         self._state = CircuitState.CLOSED
         self._failures = 0
         self._opened_at = 0.0
+        self._half_open_inflight = 0
 
     @property
     def state(self) -> CircuitState:
@@ -116,13 +130,31 @@ class CircuitBreaker:
             return self._state
 
     def allow_request(self) -> bool:
-        current = self.state
-        return current in (CircuitState.CLOSED, CircuitState.HALF_OPEN)
+        with self._lock:
+            if self._state == CircuitState.CLOSED:
+                return True
+            if self._state == CircuitState.OPEN:
+                if (time.monotonic() - self._opened_at) >= self.recovery_timeout_sec:
+                    self._state = CircuitState.HALF_OPEN
+                    self._half_open_inflight = 1
+                    return True
+                return False
+            if self._half_open_inflight < self.half_open_max_calls:
+                self._half_open_inflight += 1
+                return True
+            return False
+
+    def cancel_request(self) -> None:
+        """Release a half-open probe slot if a caller aborts before recording an outcome."""
+        with self._lock:
+            if self._state == CircuitState.HALF_OPEN:
+                self._half_open_inflight = max(0, self._half_open_inflight - 1)
 
     def record_success(self) -> None:
         with self._lock:
             self._failures = 0
             self._state = CircuitState.CLOSED
+            self._half_open_inflight = 0
 
     def record_failure(self) -> None:
         with self._lock:
@@ -130,6 +162,7 @@ class CircuitBreaker:
             if self._state == CircuitState.HALF_OPEN or self._failures >= self.failure_threshold:
                 self._state = CircuitState.OPEN
                 self._opened_at = time.monotonic()
+                self._half_open_inflight = 0
 
 
 class IdempotencyOutcome(str, Enum):
@@ -190,3 +223,129 @@ class IdempotencyStore:
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
+
+
+def read_secret_file(env_var: str, file_env_var: str) -> str:
+    """Load a secret from `file_env_var` when set (fail-closed if empty/unreadable), else `env_var`."""
+    secret_path_raw = (os.getenv(file_env_var) or "").strip()
+    if secret_path_raw:
+        secret_path = Path(secret_path_raw)
+        try:
+            content = secret_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ValueError(f"Unable to read secret file from {file_env_var}: {exc}") from exc
+        if not content:
+            raise ValueError(f"Secret file referenced by {file_env_var} is empty")
+        return content
+    return os.getenv(env_var, "")
+
+
+def extract_api_key(headers: Mapping[str, str]) -> str | None:
+    """Extract an API key from `X-API-Key` or `Authorization: Bearer` headers."""
+    api_key: str | None = None
+    bearer: str | None = None
+    for k, v in headers.items():
+        lk = k.lower()
+        if lk == "x-api-key" and v:
+            api_key = v.strip()
+        elif lk == "authorization" and v:
+            parts = v.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].lower() == "bearer":
+                bearer = parts[1].strip()
+    return api_key or bearer or None
+
+
+def parse_api_keys(single_key: str = "", multi_keys_raw: str = "") -> dict[str, str]:
+    """Parse `key_id:secret` pairs for zero-downtime key rotation, preserving legacy `single_key`."""
+    ring: dict[str, str] = {}
+    unnamed_idx = 1
+    for raw_entry in (multi_keys_raw or "").split(","):
+        entry = raw_entry.strip()
+        if not entry:
+            continue
+        if ":" in entry:
+            key_id, secret = entry.split(":", 1)
+            key_id = key_id.strip()
+            secret = secret.strip()
+            if key_id and secret and _KEY_ID_RE.match(key_id):
+                ring[key_id] = secret
+        else:
+            while f"key-{unnamed_idx}" in ring:
+                unnamed_idx += 1
+            ring[f"key-{unnamed_idx}"] = entry
+            unnamed_idx += 1
+
+    single = (single_key or "").strip()
+    if single and single not in ring.values():
+        ring.setdefault("default", single)
+    return ring
+
+
+def verify_api_key_ring(provided: str | None, key_ring: Mapping[str, str]) -> str | None:
+    """Constant-time verification against all active keys; returns matched `key_id` or `None`."""
+    if not key_ring:
+        return "anonymous"
+    if not provided:
+        return None
+    provided_bytes = provided.encode("utf-8")
+    matched_id: str | None = None
+    for key_id, secret in key_ring.items():
+        if hmac.compare_digest(provided_bytes, secret.encode("utf-8")):
+            matched_id = key_id
+    return matched_id
+
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_trusted_proxy_networks(cidrs_raw: str) -> tuple[IPNetwork, ...]:
+    """Parse comma-separated trusted proxy IPs or CIDRs."""
+    nets: list[IPNetwork] = []
+    for raw in (cidrs_raw or "").split(","):
+        entry = raw.strip()
+        if not entry:
+            continue
+        try:
+            nets.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            continue
+    return tuple(nets)
+
+
+def _ip_in_networks(ip_str: str, networks: tuple[IPNetwork, ...]) -> bool:
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return any(addr in net for net in networks)
+
+
+def resolve_client_ip(
+    peer_ip: str | None,
+    headers: Mapping[str, str],
+    trusted_proxies: tuple[IPNetwork, ...],
+) -> str:
+    """Trust `X-Forwarded-For` (rightmost untrusted hop) only when `peer_ip` is a trusted proxy."""
+    peer = (peer_ip or "").strip()
+    if not peer:
+        return "unknown"
+    if not trusted_proxies or not _ip_in_networks(peer, trusted_proxies):
+        return peer
+
+    xff = ""
+    for k, v in headers.items():
+        if k.lower() == "x-forwarded-for" and v:
+            xff = v
+            break
+    if not xff:
+        return peer
+
+    hops = [part.strip() for part in xff.split(",") if part.strip()]
+    for hop in reversed(hops):
+        try:
+            ipaddress.ip_address(hop)
+        except ValueError:
+            return peer
+        if not _ip_in_networks(hop, trusted_proxies):
+            return hop
+    return peer

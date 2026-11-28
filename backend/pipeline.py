@@ -23,25 +23,51 @@ LOGGER = logging.getLogger(__name__)
 
 
 class SSEBroker:
-    """Thread-safe Server-Sent Events fan-out with bounded per-subscriber queues."""
+    """Thread-safe Server-Sent Events fan-out with global & per-IP caps and bounded queues."""
 
-    def __init__(self, max_subscribers: int = 64, queue_size: int = 64) -> None:
-        self.max_subscribers = max_subscribers
-        self.queue_size = queue_size
+    def __init__(
+        self,
+        max_subscribers: int = 64,
+        queue_size: int = 64,
+        max_per_ip: int = 8,
+    ) -> None:
+        self.max_subscribers = max(1, int(max_subscribers))
+        self.queue_size = max(1, int(queue_size))
+        self.max_per_ip = max(1, int(max_per_ip))
         self._lock = threading.Lock()
         self._subs: set[queue.Queue[str]] = set()
+        self._sub_ips: dict[queue.Queue[str], str] = {}
+        self._ip_counts: dict[str, int] = {}
 
-    def subscribe(self) -> queue.Queue[str] | None:
+    def subscribe_with_reason(
+        self, client_ip: str = "unknown"
+    ) -> tuple[queue.Queue[str] | None, str | None]:
+        ip_key = (client_ip or "unknown").strip() or "unknown"
         q: queue.Queue[str] = queue.Queue(maxsize=self.queue_size)
         with self._lock:
+            if self._ip_counts.get(ip_key, 0) >= self.max_per_ip:
+                return None, "ip_limit"
             if len(self._subs) >= self.max_subscribers:
-                return None
+                return None, "global_limit"
             self._subs.add(q)
-            return q
+            self._sub_ips[q] = ip_key
+            self._ip_counts[ip_key] = self._ip_counts.get(ip_key, 0) + 1
+            return q, None
+
+    def subscribe(self, client_ip: str = "unknown") -> queue.Queue[str] | None:
+        q, _ = self.subscribe_with_reason(client_ip)
+        return q
 
     def unsubscribe(self, q: queue.Queue[str]) -> None:
         with self._lock:
             self._subs.discard(q)
+            ip_key = self._sub_ips.pop(q, None)
+            if ip_key is not None:
+                remaining = self._ip_counts.get(ip_key, 0) - 1
+                if remaining > 0:
+                    self._ip_counts[ip_key] = remaining
+                else:
+                    self._ip_counts.pop(ip_key, None)
 
     def publish(self, event_name: str, payload: dict[str, Any]) -> None:
         frame = f"event: {event_name}\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
@@ -78,14 +104,14 @@ class TelemetryPipeline:
         self.dlq_total = 0
         self.alerts_emitted_total = 0
 
-    def ingest_telemetry(
+    def ingest_telemetry_ex(
         self,
         raw_payload: bytes | str,
         *,
         topic: str = "internal",
         expected_device_id: str | None = None,
-    ) -> tuple[bool, list[dict[str, Any]]]:
-        """Validate, evaluate, persist, and broadcast a telemetry frame."""
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Validate, evaluate, persist, and broadcast a telemetry frame with explicit outcome."""
         try:
             event = validate_telemetry_payload(
                 raw_payload,
@@ -100,14 +126,17 @@ class TelemetryPipeline:
                     self.storage_breaker.record_success()
                 except Exception:
                     self.storage_breaker.record_failure()
+                except BaseException:
+                    self.storage_breaker.cancel_request()
+                    raise
             with self._metrics_lock:
                 self.dlq_total += 1
-            return False, []
+            return "dlq", []
 
         statuses, findings = self.evaluator.evaluate_telemetry(event.device_id, event.metrics)
         if not self.storage_breaker.allow_request():
             LOGGER.error("Storage circuit breaker OPEN; dropping frame for %s", event.device_id)
-            return False, []
+            return "retryable_error", []
 
         try:
             created_alerts = self.storage.record_telemetry(event, statuses, findings)
@@ -115,7 +144,10 @@ class TelemetryPipeline:
         except Exception as exc:
             self.storage_breaker.record_failure()
             LOGGER.exception("Failed persisting telemetry for %s: %s", event.device_id, exc)
-            return False, []
+            return "retryable_error", []
+        except BaseException:
+            self.storage_breaker.cancel_request()
+            raise
 
         with self._metrics_lock:
             self.ingested_total += 1
@@ -133,16 +165,31 @@ class TelemetryPipeline:
         for alert in created_alerts:
             self.sse.publish("alert", alert)
 
-        return True, created_alerts
+        return "ok", created_alerts
 
-    def ingest_status(
+    def ingest_telemetry(
         self,
         raw_payload: bytes | str,
         *,
         topic: str = "internal",
         expected_device_id: str | None = None,
-    ) -> bool:
-        """Process device online/offline status (including MQTT LWT)."""
+    ) -> tuple[bool, list[dict[str, Any]]]:
+        """Validate, evaluate, persist, and broadcast a telemetry frame."""
+        outcome, created_alerts = self.ingest_telemetry_ex(
+            raw_payload,
+            topic=topic,
+            expected_device_id=expected_device_id,
+        )
+        return outcome == "ok", created_alerts
+
+    def ingest_status_ex(
+        self,
+        raw_payload: bytes | str,
+        *,
+        topic: str = "internal",
+        expected_device_id: str | None = None,
+    ) -> str:
+        """Process device online/offline status (including MQTT LWT) with explicit outcome."""
         try:
             device_id, status = validate_status_payload(
                 raw_payload,
@@ -156,10 +203,42 @@ class TelemetryPipeline:
                     self.storage_breaker.record_success()
                 except Exception:
                     self.storage_breaker.record_failure()
+                except BaseException:
+                    self.storage_breaker.cancel_request()
+                    raise
             with self._metrics_lock:
                 self.dlq_total += 1
-            return False
+            return "dlq"
 
-        self.storage.set_device_status(device_id, status)
+        if not self.storage_breaker.allow_request():
+            LOGGER.error("Storage circuit breaker OPEN; dropping status for %s", device_id)
+            return "retryable_error"
+        try:
+            self.storage.set_device_status(device_id, status)
+            self.storage_breaker.record_success()
+        except Exception as exc:
+            self.storage_breaker.record_failure()
+            LOGGER.exception("Failed persisting status for %s: %s", device_id, exc)
+            return "retryable_error"
+        except BaseException:
+            self.storage_breaker.cancel_request()
+            raise
         self.sse.publish("status", {"device_id": device_id, "status": status})
-        return True
+        return "ok"
+
+    def ingest_status(
+        self,
+        raw_payload: bytes | str,
+        *,
+        topic: str = "internal",
+        expected_device_id: str | None = None,
+    ) -> bool:
+        """Process device online/offline status (including MQTT LWT)."""
+        return (
+            self.ingest_status_ex(
+                raw_payload,
+                topic=topic,
+                expected_device_id=expected_device_id,
+            )
+            == "ok"
+        )
