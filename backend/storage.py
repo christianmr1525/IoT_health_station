@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -80,12 +81,28 @@ CREATE TABLE IF NOT EXISTS audit_log (
     resource TEXT NOT NULL,
     outcome TEXT NOT NULL,
     detail TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    prev_hash TEXT NOT NULL DEFAULT '',
+    row_hash TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_audit_log_time
     ON audit_log(id DESC);
 """
+
+
+def _compute_audit_hash(
+    prev_hash: str,
+    event_type: str,
+    actor: str,
+    client_ip: str,
+    resource: str,
+    outcome: str,
+    detail: str,
+    created_at: str,
+) -> str:
+    payload = "|".join([prev_hash, event_type, actor, client_ip, resource, outcome, detail, created_at])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 class SQLiteStorage:
@@ -111,6 +128,14 @@ class SQLiteStorage:
         self._conn.row_factory = sqlite3.Row
         with self._lock:
             self._conn.executescript(_SCHEMA_SQL)
+            cols = {
+                r["name"]
+                for r in self._conn.execute("PRAGMA table_info(audit_log)").fetchall()
+            }
+            if "prev_hash" not in cols:
+                self._conn.execute("ALTER TABLE audit_log ADD COLUMN prev_hash TEXT NOT NULL DEFAULT ''")
+            if "row_hash" not in cols:
+                self._conn.execute("ALTER TABLE audit_log ADD COLUMN row_hash TEXT NOT NULL DEFAULT ''")
             self._conn.commit()
         if os.name != "nt" and self.db_path != ":memory:":
             try:
@@ -288,27 +313,73 @@ class SQLiteStorage:
         detail: str = "",
     ) -> None:
         now_iso = datetime.now(timezone.utc).isoformat()
+        s_event = sanitize_log_value(event_type)[:64]
+        s_actor = sanitize_log_value(actor)[:64]
+        s_ip = sanitize_log_value(client_ip)[:64]
+        s_res = sanitize_log_value(resource)[:128]
+        s_out = sanitize_log_value(outcome)[:32]
+        s_det = sanitize_log_value(detail)[:256]
+
         with self._lock:
+            last_row = self._conn.execute(
+                "SELECT row_hash FROM audit_log ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            prev_hash = str(last_row["row_hash"]) if last_row and last_row["row_hash"] else "GENESIS"
+            row_hash = _compute_audit_hash(
+                prev_hash, s_event, s_actor, s_ip, s_res, s_out, s_det, now_iso
+            )
             self._conn.execute(
                 """
-                INSERT INTO audit_log (event_type, actor, client_ip, resource, outcome, detail, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO audit_log (
+                    event_type, actor, client_ip, resource, outcome, detail, created_at, prev_hash, row_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (
-                    sanitize_log_value(event_type)[:64],
-                    sanitize_log_value(actor)[:64],
-                    sanitize_log_value(client_ip)[:64],
-                    sanitize_log_value(resource)[:128],
-                    sanitize_log_value(outcome)[:32],
-                    sanitize_log_value(detail)[:256],
-                    now_iso,
-                ),
+                (s_event, s_actor, s_ip, s_res, s_out, s_det, now_iso, prev_hash, row_hash),
             )
             self._conn.execute(
                 "DELETE FROM audit_log WHERE id NOT IN (SELECT id FROM audit_log ORDER BY id DESC LIMIT ?)",
                 (self.max_audit_rows,),
             )
             self._conn.commit()
+
+    def verify_audit_chain(self) -> tuple[bool, int]:
+        """Verify the SHA-256 hash chain across all retained `audit_log` rows."""
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM audit_log ORDER BY id ASC").fetchall()
+        if not rows:
+            return True, 0
+        expected_prev: str | None = None
+        for r in rows:
+            prev_h = str(r["prev_hash"])
+            row_h = str(r["row_hash"])
+            if expected_prev is not None and prev_h != expected_prev:
+                return False, len(rows)
+            recomputed = _compute_audit_hash(
+                prev_h,
+                str(r["event_type"]),
+                str(r["actor"]),
+                str(r["client_ip"]),
+                str(r["resource"]),
+                str(r["outcome"]),
+                str(r["detail"]),
+                str(r["created_at"]),
+            )
+            if recomputed != row_h:
+                return False, len(rows)
+            expected_prev = row_h
+        return True, len(rows)
+
+    def has_device_or_capacity(self, device_id: str, max_devices: int) -> bool:
+        """Return True if `device_id` already exists or total devices < `max_devices`."""
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT 1 FROM devices WHERE device_id = ? LIMIT 1",
+                (device_id,),
+            ).fetchone()
+            if existing is not None:
+                return True
+            count = int(self._conn.execute("SELECT COUNT(*) FROM devices").fetchone()[0])
+            return count < max(1, int(max_devices))
 
     def get_audit_log(self, limit: int = 100) -> list[dict[str, Any]]:
         safe_limit = max(1, min(500, int(limit)))
@@ -327,6 +398,7 @@ class SQLiteStorage:
                 "outcome": r["outcome"],
                 "detail": r["detail"],
                 "created_at": r["created_at"],
+                "row_hash": r["row_hash"],
             }
             for r in rows
         ]

@@ -25,9 +25,11 @@
 #include <DHT.h>
 #include <MAX3010x.h>
 #include <LiquidCrystal.h>
+#include <esp_task_wdt.h>
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 // ---------------------------- HARDWARE CONSTANTS ----------------------------
 #define BOARD_NAME "ESP-32"
@@ -325,6 +327,19 @@ static void maintainNetworkNonBlocking() {
     return;
   }
 
+#if USE_TLS
+  static bool ntpConfigured = false;
+  if (!ntpConfigured) {
+    configTime(0, 0, "pool.ntp.org", "time.nist.gov");
+    ntpConfigured = true;
+  }
+  if (time(nullptr) < 1700000000L) {
+    Serial.println("[NET] Waiting for NTP clock sync before TLS handshake...");
+    nextReconnectAttemptMs = now + 2000;
+    return;
+  }
+#endif
+
   Serial.print("[NET] Connecting MQTT broker ");
   Serial.println(MQTT_BROKER_HOST);
   bool connected = false;
@@ -586,12 +601,29 @@ void setup() {
 
 #if USE_TLS
   netClient.setCACert(MQTT_CA_CERT);
+#if USE_MTLS
+  netClient.setCertificate(MQTT_CLIENT_CERT);
+  netClient.setPrivateKey(MQTT_CLIENT_KEY);
+#endif
 #endif
   mqttClient.begin(MQTT_BROKER_HOST, MQTT_BROKER_PORT, netClient);
 
   static char lwtPayload[128];
   snprintf(lwtPayload, sizeof(lwtPayload), "{\"device_id\":\"%s\",\"status\":\"offline\"}", DEVICE_ID);
   mqttClient.setWill(topicStatus, lwtPayload, true, 1);
+
+  // Hardware task watchdog (30s): recovers automatically from EMI/hangs
+#if defined(ESP_IDF_VERSION_MAJOR) && ESP_IDF_VERSION_MAJOR >= 5
+  esp_task_wdt_config_t wdtCfg = {
+    .timeout_ms = 30000,
+    .idle_core_mask = 0,
+    .trigger_panic = true,
+  };
+  esp_task_wdt_reconfigure(&wdtCfg);
+#else
+  esp_task_wdt_init(30, true);
+#endif
+  esp_task_wdt_add(NULL);
 
   xTaskCreatePinnedToCore(
     TaskMAX30102,
@@ -605,6 +637,9 @@ void setup() {
 }
 
 void loop() {
+  esp_task_wdt_reset();
+
+#if ENABLE_SERIAL_CTRL
   if (Serial.available()) {
     char cmd = (char)Serial.read();
     if (cmd == 'p' && !pulseReadPaused && taskMaxHandle != NULL) {
@@ -617,6 +652,7 @@ void loop() {
       Serial.println("[CTRL] MAX30102 resumed.");
     }
   }
+#endif
 
   maintainNetworkNonBlocking();
 

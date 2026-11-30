@@ -56,7 +56,7 @@ cp .env.example .env
 docker compose --profile sim up -d --build
 ```
 
-Then open `http://127.0.0.1:8095`. To stop the containers:
+Then open `http://127.0.0.1:8095` (`.env` works out of the box with no edits needed for local runs). To stop the containers:
 
 ```bash
 docker compose --profile sim down
@@ -146,12 +146,12 @@ python -m unittest discover -s tests -v
 # Or via Makefile: make test / make lint / make demo
 ```
 
-All 26 tests pass locally. GitHub Actions runs `ruff`, `compileall`, `unittest`, `Bandit`, `pip-audit`, `Trivy` (config, secrets, CycloneDX SBOM), and compiles the ESP32 firmware with both `USE_TLS=0` and `USE_TLS=1`.
+All 29 tests pass locally. GitHub Actions runs `ruff`, `compileall`, `unittest`, `Bandit`, `pip-audit`, `Trivy` (config, secrets, CycloneDX SBOM), and compiles the ESP32 firmware with both `USE_TLS=0` and `USE_TLS=1` + `USE_MTLS=1`.
 
 **Before exposing beyond `localhost` (LAN / cloud):**
-1. Put the dashboard behind HTTPS and set `HEALTH_API_KEYS` + `TRUSTED_PROXY_CIDRS` (see [`.env.example`](.env.example)).
-2. Switch Mosquitto to [`mosquitto/mosquitto.prod.conf`](mosquitto/mosquitto.prod.conf) (`allow_anonymous false`, `password_file`, [`mosquitto/acl`](mosquitto/acl), TLS `:8883`) and set `MQTT_REQUIRE_TLS=true` + `MQTT_PASSWORD_FILE`.
-3. Set `USE_TLS 1` and `MQTT_BROKER_PORT 8883` in `Firmware/config.h` with your broker CA certificate.
+1. Put the dashboard behind HTTPS and set `HEALTH_API_KEYS` + `TRUSTED_PROXY_CIDRS` (see [`.env.example`](.env.example)); repeated auth failures trigger exponential IP lockouts (`AuthFailureGuard`).
+2. Switch Mosquitto to [`mosquitto/mosquitto.prod.conf`](mosquitto/mosquitto.prod.conf) (or [`mosquitto/mosquitto.mtls.conf`](mosquitto/mosquitto.mtls.conf) for Mutual TLS device certificates) and set `MQTT_REQUIRE_TLS=true` + `MQTT_PASSWORD_FILE`.
+3. Set `USE_TLS 1` (and `USE_MTLS 1` if using client certs) and `MQTT_BROKER_PORT 8883` in `Firmware/config.h`; `ENABLE_SERIAL_CTRL 0` keeps USB Serial pause commands disabled by default.
 
 ---
 
@@ -245,6 +245,24 @@ IoT_health_station/
 | **Air Quality / CO** | `<= 10 ppm` | `10.1 – 35 ppm` | `> 35 ppm` |
 | **Temperature** | `18 – 28 °C` | `10 – 17.9` or `28.1 – 34 °C` | `< 10` or `> 34 °C` |
 | **Humidity** | `30 – 60% RH` | `< 30%` or `> 60%` | — |
+
+</details>
+
+<details>
+<summary>Environment variables (.env)</summary>
+
+Copying `.env.example` to `.env` requires no edits for local or Docker demo runs. Only change these when customizing ports, retention, or enabling network security:
+
+| Variable | Default | Edit locally? | When to change |
+| :--- | :--- | :--- | :--- |
+| `HEALTH_PORT` | `8095` | No | Port `8095` is already in use |
+| `HEALTH_RETENTION_DAYS` | `30` | No | Keep more or fewer days of SQLite telemetry |
+| `ALERT_COOLDOWN_SEC` | `60` | No | Adjust minimum seconds between duplicate alerts |
+| `SIM_INTERVAL_SEC` | `2.0` | No | Speed up or slow down Docker simulator ticks |
+| `HEALTH_API_KEYS` | *(empty)* | No | Exposing beyond `localhost` (`key_id:secret` pairs) |
+| `TRUSTED_PROXY_CIDRS` | *(empty)* | No | Running behind Nginx/Caddy/Traefik |
+| `MQTT_USERNAME` / `MQTT_PASSWORD_FILE` | *(empty)* | No | Mosquitto has `allow_anonymous false` |
+| `MQTT_CA_CERTS` / `MQTT_REQUIRE_TLS` | *(empty)* / `false` | No | Using TLS on port `8883` in production |
 
 </details>
 

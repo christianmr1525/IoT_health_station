@@ -44,9 +44,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     retention_days = int(os.getenv("HEALTH_RETENTION_DAYS", "30"))
+    max_devices = int(os.getenv("MAX_DEVICES", "128"))
     storage = SQLiteStorage(args.db, retention_days=retention_days)
     evaluator = ClinicalAlertEvaluator(cooldown_sec=float(os.getenv("ALERT_COOLDOWN_SEC", "60")))
-    pipeline = TelemetryPipeline(storage=storage, evaluator=evaluator)
+    pipeline = TelemetryPipeline(storage=storage, evaluator=evaluator, max_devices=max_devices)
     api_key_ring = parse_api_keys(
         single_key=os.getenv("HEALTH_API_KEY", ""),
         multi_keys_raw=os.getenv("HEALTH_API_KEYS", ""),

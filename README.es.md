@@ -56,7 +56,7 @@ cp .env.example .env
 docker compose --profile sim up -d --build
 ```
 
-Luego abre `http://127.0.0.1:8095`. Para apagar los contenedores:
+Luego abre `http://127.0.0.1:8095` (no necesitas editar `.env` para correrlo en local). Para apagar los contenedores:
 
 ```bash
 docker compose --profile sim down
@@ -146,12 +146,12 @@ python -m unittest discover -s tests -v
 # O con Makefile: make test / make lint / make demo
 ```
 
-Las 26 pruebas pasan en local. En GitHub Actions corren `ruff`, `compileall`, `unittest`, `Bandit`, `pip-audit`, `Trivy` (configuración, secretos y SBOM CycloneDX) y compilación del firmware ESP32 con `USE_TLS=0` y `USE_TLS=1`.
+Las 29 pruebas pasan en local. En GitHub Actions corren `ruff`, `compileall`, `unittest`, `Bandit`, `pip-audit`, `Trivy` (configuración, secretos y SBOM CycloneDX) y compilación del firmware ESP32 con `USE_TLS=0` y `USE_TLS=1` + `USE_MTLS=1`.
 
 **Antes de exponerlo fuera de `localhost` (LAN / nube):**
-1. Coloca el dashboard detrás de HTTPS y configura `HEALTH_API_KEYS` + `TRUSTED_PROXY_CIDRS` (ver [`.env.example`](.env.example)).
-2. Cambia Mosquitto a [`mosquitto/mosquitto.prod.conf`](mosquitto/mosquitto.prod.conf) (`allow_anonymous false`, `password_file`, [`mosquitto/acl`](mosquitto/acl), TLS `:8883`) y activa `MQTT_REQUIRE_TLS=true` + `MQTT_PASSWORD_FILE`.
-3. Activa `USE_TLS 1` y `MQTT_BROKER_PORT 8883` en `Firmware/config.h` con el certificado CA de tu broker.
+1. Coloca el dashboard detrás de HTTPS y configura `HEALTH_API_KEYS` + `TRUSTED_PROXY_CIDRS` (ver [`.env.example`](.env.example)); fallos repetidos de auth disparan bloqueo exponencial por IP (`AuthFailureGuard`).
+2. Cambia Mosquitto a [`mosquitto/mosquitto.prod.conf`](mosquitto/mosquitto.prod.conf) (o [`mosquitto/mosquitto.mtls.conf`](mosquitto/mosquitto.mtls.conf) para certificados cliente mTLS) y activa `MQTT_REQUIRE_TLS=true` + `MQTT_PASSWORD_FILE`.
+3. Activa `USE_TLS 1` (y `USE_MTLS 1` si usas certificado cliente) y `MQTT_BROKER_PORT 8883` en `Firmware/config.h`; `ENABLE_SERIAL_CTRL 0` mantiene desactivada la pausa por USB Serial.
 
 ---
 
@@ -245,6 +245,24 @@ El `device_id` del tópico MQTT debe coincidir con `payload.device_id`. Cualquie
 | **Calidad de Aire / CO** | `<= 10 ppm` | `10.1 – 35 ppm` | `> 35 ppm` |
 | **Temperatura** | `18 – 28 °C` | `10 – 17.9` o `28.1 – 34 °C` | `< 10` o `> 34 °C` |
 | **Humedad** | `30 – 60% RH` | `< 30%` o `> 60%` | — |
+
+</details>
+
+<details>
+<summary>Variables de entorno (.env)</summary>
+
+Al copiar `.env.example` como `.env` no hace falta editar nada para correr el demo local o en Docker. Solo ajusta estas variables si cambias puertos, retención o activas seguridad de red:
+
+| Variable | Valor por defecto | ¿Editar en local? | Cuándo cambiarla |
+| :--- | :--- | :--- | :--- |
+| `HEALTH_PORT` | `8095` | No | El puerto `8095` ya está ocupado |
+| `HEALTH_RETENTION_DAYS` | `30` | No | Guardar más o menos días de historial en SQLite |
+| `ALERT_COOLDOWN_SEC` | `60` | No | Segundos mínimos entre alertas repetidas |
+| `SIM_INTERVAL_SEC` | `2.0` | No | Acelerar o frenar el simulador en Docker |
+| `HEALTH_API_KEYS` | *(vacío)* | No | Si expones el dashboard fuera de `localhost` (`key_id:secret`) |
+| `TRUSTED_PROXY_CIDRS` | *(vacío)* | No | Si pones Nginx/Caddy/Traefik delante |
+| `MQTT_USERNAME` / `MQTT_PASSWORD_FILE` | *(vacío)* | No | Si Mosquitto usa `allow_anonymous false` |
+| `MQTT_CA_CERTS` / `MQTT_REQUIRE_TLS` | *(vacío)* / `false` | No | Si activas TLS en el puerto `8883` |
 
 </details>
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any
@@ -109,11 +110,12 @@ def evaluate_metric(metric: str, value: float) -> ClinicalFinding:
 class ClinicalAlertEvaluator:
     """Evaluates telemetry metrics and suppresses duplicate alerts during cooldowns."""
 
-    def __init__(self, cooldown_sec: float = 60.0) -> None:
+    def __init__(self, cooldown_sec: float = 60.0, max_entries: int = 2048) -> None:
         self.cooldown_sec = max(0.0, float(cooldown_sec))
+        self.max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
         # (device_id, metric) -> (last_severity, last_emitted_monotonic)
-        self._last_state: dict[tuple[str, str], tuple[Severity, float]] = {}
+        self._last_state: OrderedDict[tuple[str, str], tuple[Severity, float]] = OrderedDict()
 
     def evaluate_telemetry(
         self,
@@ -157,6 +159,9 @@ class ClinicalAlertEvaluator:
                 prev = self._last_state.get(key)
                 if finding.severity == Severity.NORMAL:
                     self._last_state[key] = (Severity.NORMAL, now)
+                    self._last_state.move_to_end(key)
+                    while len(self._last_state) > self.max_entries:
+                        self._last_state.popitem(last=False)
                     continue
 
                 should_emit = False
@@ -173,5 +178,8 @@ class ClinicalAlertEvaluator:
                 if should_emit:
                     self._last_state[key] = (finding.severity, now)
                     alerts_to_emit.append(finding)
+                self._last_state.move_to_end(key)
+                while len(self._last_state) > self.max_entries:
+                    self._last_state.popitem(last=False)
 
         return statuses, alerts_to_emit

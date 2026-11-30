@@ -31,6 +31,8 @@ class HealthMQTTWorker:
         username: str = "",
         password: str = "",
         ca_certs: str = "",
+        certfile: str = "",
+        keyfile: str = "",
         require_tls: bool = False,
         client_id: str = "health-station-backend",
     ) -> None:
@@ -48,6 +50,8 @@ class HealthMQTTWorker:
         self.username = username
         self.password = password
         self.ca_certs = ca_certs
+        self.certfile = certfile
+        self.keyfile = keyfile
         self.require_tls = bool(require_tls)
         self.client_id = client_id
         self.connected = False
@@ -61,7 +65,12 @@ class HealthMQTTWorker:
         if username:
             self._client.username_pw_set(username, password)
         if ca_certs:
-            self._client.tls_set(ca_certs=ca_certs, tls_version=ssl.PROTOCOL_TLS_CLIENT)
+            self._client.tls_set(
+                ca_certs=ca_certs,
+                certfile=certfile or None,
+                keyfile=keyfile or None,
+                tls_version=ssl.PROTOCOL_TLS_CLIENT,
+            )
 
         self._client.on_connect = self._on_connect
         self._client.on_disconnect = self._on_disconnect
@@ -133,5 +142,7 @@ class HealthMQTTWorker:
             username=os.getenv("MQTT_USERNAME", ""),
             password=read_secret_file("MQTT_PASSWORD", "MQTT_PASSWORD_FILE"),
             ca_certs=os.getenv("MQTT_CA_CERTS", ""),
+            certfile=os.getenv("MQTT_CLIENT_CERT", ""),
+            keyfile=os.getenv("MQTT_CLIENT_KEY", ""),
             require_tls=require_tls,
         )

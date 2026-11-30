@@ -7,10 +7,11 @@ import logging
 import queue
 import threading
 import time
+from collections import OrderedDict
 from typing import Any
 
 from backend.clinical import ClinicalAlertEvaluator
-from backend.resilience import CircuitBreaker
+from backend.resilience import CircuitBreaker, TokenBucketRateLimiter
 from backend.schema import (
     TelemetryValidationError,
     build_dlq_record,
@@ -92,17 +93,44 @@ class TelemetryPipeline:
         storage: SQLiteStorage,
         evaluator: ClinicalAlertEvaluator | None = None,
         sse_broker: SSEBroker | None = None,
+        *,
+        max_devices: int = 128,
+        per_device_rate_per_sec: float = 10.0,
+        per_device_burst: int = 100,
     ) -> None:
         self.storage = storage
         self.evaluator = evaluator or ClinicalAlertEvaluator(cooldown_sec=60.0)
         self.sse = sse_broker or SSEBroker()
         self.storage_breaker = CircuitBreaker("sqlite_storage", failure_threshold=5, recovery_timeout_sec=10.0)
         self.started_at = time.monotonic()
+        self.max_devices = max(1, int(max_devices))
+        self._device_limiter = TokenBucketRateLimiter(
+            rate_per_sec=per_device_rate_per_sec,
+            burst=per_device_burst,
+            max_clients=max(256, self.max_devices * 2),
+        )
+        self._seq_lock = threading.Lock()
+        self._last_seen_seq: OrderedDict[str, tuple[int, int | None]] = OrderedDict()
 
         self._metrics_lock = threading.Lock()
         self.ingested_total = 0
         self.dlq_total = 0
         self.alerts_emitted_total = 0
+
+    def _reject_to_dlq(self, topic: str, raw_payload: bytes | str, reason: str) -> None:
+        dlq_rec = build_dlq_record(topic, raw_payload, reason)
+        LOGGER.warning("Rejected telemetry on topic=%s: %s", topic, reason)
+        if self.storage_breaker.allow_request():
+            try:
+                self.storage.record_dlq(dlq_rec)
+                self.storage_breaker.record_success()
+            except Exception:
+                self.storage_breaker.record_failure()
+            except BaseException:
+                self.storage_breaker.cancel_request()
+                raise
+        with self._metrics_lock:
+            self.dlq_total += 1
 
     def ingest_telemetry_ex(
         self,
@@ -118,20 +146,35 @@ class TelemetryPipeline:
                 expected_device_id=expected_device_id,
             )
         except TelemetryValidationError as exc:
-            dlq_rec = build_dlq_record(topic, raw_payload, str(exc))
-            LOGGER.warning("Rejected telemetry on topic=%s: %s", topic, exc)
-            if self.storage_breaker.allow_request():
-                try:
-                    self.storage.record_dlq(dlq_rec)
-                    self.storage_breaker.record_success()
-                except Exception:
-                    self.storage_breaker.record_failure()
-                except BaseException:
-                    self.storage_breaker.cancel_request()
-                    raise
-            with self._metrics_lock:
-                self.dlq_total += 1
+            self._reject_to_dlq(topic, raw_payload, str(exc))
             return "dlq", []
+
+        allowed_dev, _ = self._device_limiter.allow(event.device_id)
+        if not allowed_dev:
+            self._reject_to_dlq(topic, raw_payload, "Device telemetry rate limit exceeded")
+            return "dlq", []
+
+        if not self.storage.has_device_or_capacity(event.device_id, self.max_devices):
+            self._reject_to_dlq(topic, raw_payload, "Maximum registered devices limit reached")
+            return "dlq", []
+
+        if event.seq is not None:
+            with self._seq_lock:
+                prev = self._last_seen_seq.get(event.device_id)
+                if prev is not None:
+                    prev_seq, prev_uptime = prev
+                    rebooted = (
+                        event.uptime_ms is not None
+                        and prev_uptime is not None
+                        and event.uptime_ms < prev_uptime
+                    )
+                    if not rebooted and event.seq <= prev_seq:
+                        self._reject_to_dlq(
+                            topic,
+                            raw_payload,
+                            f"Replayed or out-of-order seq {event.seq} <= {prev_seq}",
+                        )
+                        return "dlq", []
 
         statuses, findings = self.evaluator.evaluate_telemetry(event.device_id, event.metrics)
         if not self.storage_breaker.allow_request():
@@ -148,6 +191,13 @@ class TelemetryPipeline:
         except BaseException:
             self.storage_breaker.cancel_request()
             raise
+
+        if event.seq is not None:
+            with self._seq_lock:
+                self._last_seen_seq[event.device_id] = (event.seq, event.uptime_ms)
+                self._last_seen_seq.move_to_end(event.device_id)
+                while len(self._last_seen_seq) > max(256, self.max_devices * 2):
+                    self._last_seen_seq.popitem(last=False)
 
         with self._metrics_lock:
             self.ingested_total += 1
@@ -196,18 +246,11 @@ class TelemetryPipeline:
                 expected_device_id=expected_device_id,
             )
         except TelemetryValidationError as exc:
-            dlq_rec = build_dlq_record(topic, raw_payload, str(exc))
-            if self.storage_breaker.allow_request():
-                try:
-                    self.storage.record_dlq(dlq_rec)
-                    self.storage_breaker.record_success()
-                except Exception:
-                    self.storage_breaker.record_failure()
-                except BaseException:
-                    self.storage_breaker.cancel_request()
-                    raise
-            with self._metrics_lock:
-                self.dlq_total += 1
+            self._reject_to_dlq(topic, raw_payload, str(exc))
+            return "dlq"
+
+        if not self.storage.has_device_or_capacity(device_id, self.max_devices):
+            self._reject_to_dlq(topic, raw_payload, "Maximum registered devices limit reached")
             return "dlq"
 
         if not self.storage_breaker.allow_request():

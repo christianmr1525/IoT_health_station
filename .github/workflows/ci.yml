@@ -113,5 +113,5 @@ jobs:
           arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/IoT_health_station
 
           cp Firmware/IoT_health_station.ino Firmware/filters.h /tmp/tls/IoT_health_station/
-          sed 's/#define USE_TLS 0/#define USE_TLS 1/' Firmware/config.example.h > /tmp/tls/IoT_health_station/config.h
+          sed -e 's/#define USE_TLS 0/#define USE_TLS 1/' -e 's/#define USE_MTLS 0/#define USE_MTLS 1/' Firmware/config.example.h > /tmp/tls/IoT_health_station/config.h
           arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/tls/IoT_health_station

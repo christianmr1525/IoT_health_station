@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -21,6 +22,7 @@ from backend.clinical import ClinicalAlertEvaluator
 from backend.mqtt_worker import HealthMQTTWorker
 from backend.pipeline import SSEBroker, TelemetryPipeline
 from backend.resilience import (
+    AuthFailureGuard,
     CircuitBreaker,
     CircuitState,
     _LogSanitizingFilter,
@@ -59,6 +61,23 @@ class TestSecondPassResilience(unittest.TestCase):
         self.assertTrue(cb.allow_request())
         cb.record_success()
         self.assertEqual(cb.state, CircuitState.CLOSED)
+
+    def test_auth_failure_guard_lockout_and_evaluator_lru_bound(self) -> None:
+        guard = AuthFailureGuard(threshold=3, base_block_sec=5.0, max_block_sec=30.0)
+        self.assertEqual(guard.record_failure("10.0.0.5"), 0.0)
+        self.assertEqual(guard.record_failure("10.0.0.5"), 0.0)
+        block_sec = guard.record_failure("10.0.0.5")
+        self.assertGreaterEqual(block_sec, 5.0)
+        blocked, remaining = guard.is_blocked("10.0.0.5")
+        self.assertTrue(blocked)
+        self.assertGreater(remaining, 0.0)
+        guard.record_success("10.0.0.5")
+        self.assertFalse(guard.is_blocked("10.0.0.5")[0])
+
+        ev = ClinicalAlertEvaluator(cooldown_sec=60.0, max_entries=3)
+        for i in range(6):
+            ev.evaluate_telemetry(f"dev-{i}", {"bpm": 72.0})
+        self.assertEqual(len(ev._last_state), 3)
 
 
 class TestMQTTHardening(unittest.TestCase):
@@ -180,6 +199,69 @@ class TestStorageAndSSEQuota(unittest.TestCase):
         self.assertIsNotNone(q_re)
         self.assertIsNone(r_re)
 
+    def test_pipeline_anti_replay_device_cardinality_and_audit_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "audit.db"
+            storage = SQLiteStorage(db_path)
+            pipeline = TelemetryPipeline(storage=storage, max_devices=2)
+            try:
+                # Device 1 & 2 succeed
+                ok1, _ = pipeline.ingest_telemetry(
+                    json.dumps({"device_id": "d1", "seq": 10, "uptime_ms": 5000, "metrics": {"bpm": 72}}),
+                    topic="health/devices/d1/telemetry",
+                    expected_device_id="d1",
+                )
+                ok2, _ = pipeline.ingest_telemetry(
+                    json.dumps({"device_id": "d2", "seq": 1, "uptime_ms": 1000, "metrics": {"bpm": 75}}),
+                    topic="health/devices/d2/telemetry",
+                    expected_device_id="d2",
+                )
+                self.assertTrue(ok1 and ok2)
+
+                # Replay same seq -> DLQ
+                rep_ok, _ = pipeline.ingest_telemetry(
+                    json.dumps({"device_id": "d1", "seq": 10, "uptime_ms": 6000, "metrics": {"bpm": 72}}),
+                    topic="health/devices/d1/telemetry",
+                    expected_device_id="d1",
+                )
+                self.assertFalse(rep_ok)
+
+                # Device reboot (uptime_ms < previous) with seq=1 -> allowed
+                reb_ok, _ = pipeline.ingest_telemetry(
+                    json.dumps({"device_id": "d1", "seq": 1, "uptime_ms": 500, "metrics": {"bpm": 73}}),
+                    topic="health/devices/d1/telemetry",
+                    expected_device_id="d1",
+                )
+                self.assertTrue(reb_ok)
+
+                # Device 3 exceeds max_devices=2 -> DLQ
+                cap_ok, _ = pipeline.ingest_telemetry(
+                    json.dumps({"device_id": "d3", "seq": 1, "uptime_ms": 1000, "metrics": {"bpm": 70}}),
+                    topic="health/devices/d3/telemetry",
+                    expected_device_id="d3",
+                )
+                self.assertFalse(cap_ok)
+
+                # Audit chain intact, then tampered directly in SQLite
+                storage.record_audit(event_type="t1", actor="op", client_ip="127.0.0.1", resource="/a", outcome="200")
+                storage.record_audit(event_type="t2", actor="op", client_ip="127.0.0.1", resource="/b", outcome="200")
+                self.assertEqual(storage.verify_audit_chain(), (True, 2))
+            finally:
+                storage.close()
+
+            conn = sqlite3.connect(db_path)
+            conn.execute("UPDATE audit_log SET outcome = '403' WHERE id = 1")
+            conn.commit()
+            conn.close()
+
+            storage2 = SQLiteStorage(db_path)
+            try:
+                valid, count = storage2.verify_audit_chain()
+                self.assertFalse(valid)
+                self.assertEqual(count, 2)
+            finally:
+                storage2.close()
+
 
 class TestWebZeroTrustAndHeaders(unittest.TestCase):
     def setUp(self) -> None:
@@ -281,7 +363,9 @@ class TestWebZeroTrustAndHeaders(unittest.TestCase):
 
         code, _, raw = self._req("/api/audit?limit=10", headers={"X-API-Key": "secret-alpha"})
         self.assertEqual(code, 200)
-        events = json.loads(raw)["events"]
+        audit_body = json.loads(raw)
+        self.assertTrue(audit_body["chain_valid"])
+        events = audit_body["events"]
         self.assertTrue(any(e["event_type"] == "alert_ack" for e in events))
 
         # Request smuggling guard: Transfer-Encoding rejected with 411
@@ -302,6 +386,20 @@ class TestWebZeroTrustAndHeaders(unittest.TestCase):
         # Strict status schema rejects unexpected keys
         with self.assertRaises(TelemetryValidationError):
             validate_status_payload('{"device_id":"st-1","status":"online","extra":1}')
+
+    def test_bruteforce_401_triggers_429_lockout(self) -> None:
+        for _ in range(5):
+            code, _, _ = self._req(
+                "/api/snapshot",
+                headers={"X-API-Key": "wrong-key", "X-Forwarded-For": "198.51.100.77"},
+            )
+            self.assertEqual(code, 401)
+        code, hdrs, _ = self._req(
+            "/api/snapshot",
+            headers={"X-API-Key": "secret-alpha", "X-Forwarded-For": "198.51.100.77"},
+        )
+        self.assertEqual(code, 429)
+        self.assertIn("retry-after", hdrs)
 
     def test_sse_per_ip_quota_over_http_and_trusted_proxy_ip(self) -> None:
         self.assertEqual(
@@ -372,6 +470,15 @@ class TestSupplyChainAndRepoPolicies(unittest.TestCase):
     def test_firmware_tls_order_csv_guard_and_zero_inline_styles(self) -> None:
         ino_text = (PROJECT_ROOT / "Firmware" / "IoT_health_station.ino").read_text(encoding="utf-8")
         self.assertLess(ino_text.index('#include "config.h"'), ino_text.index("#if USE_TLS"))
+        self.assertIn("esp_task_wdt_reset()", ino_text)
+        self.assertIn("configTime(", ino_text)
+        self.assertIn("ENABLE_SERIAL_CTRL", ino_text)
+        self.assertIn("USE_MTLS", ino_text)
+
+        cfg_text = (PROJECT_ROOT / "Firmware" / "config.example.h").read_text(encoding="utf-8")
+        self.assertIn("#define ENABLE_SERIAL_CTRL 0", cfg_text)
+        self.assertIn("#define USE_MTLS 0", cfg_text)
+        self.assertTrue((PROJECT_ROOT / "mosquitto" / "mosquitto.mtls.conf").is_file())
 
         js_text = (PROJECT_ROOT / "backend" / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("/^[=+\\-@\\t\\r]/", js_text)

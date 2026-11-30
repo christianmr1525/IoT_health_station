@@ -349,3 +349,54 @@ def resolve_client_ip(
         if not _ip_in_networks(hop, trusted_proxies):
             return hop
     return peer
+
+
+class AuthFailureGuard:
+    """Progressive exponential lockout for repeated auth/CSRF failures per client IP."""
+
+    def __init__(
+        self,
+        threshold: int = 5,
+        base_block_sec: float = 15.0,
+        max_block_sec: float = 300.0,
+        max_clients: int = 4096,
+    ) -> None:
+        self.threshold = max(1, int(threshold))
+        self.base_block_sec = max(1.0, float(base_block_sec))
+        self.max_block_sec = max(self.base_block_sec, float(max_block_sec))
+        self.max_clients = max(1, int(max_clients))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[int, float]] = OrderedDict()
+
+    def is_blocked(self, client_ip: str) -> tuple[bool, float]:
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(client_ip)
+            if entry is None:
+                return False, 0.0
+            _, blocked_until = entry
+            if now < blocked_until:
+                self._entries.move_to_end(client_ip)
+                return True, round(max(0.1, blocked_until - now), 2)
+            return False, 0.0
+
+    def record_failure(self, client_ip: str) -> float:
+        now = time.monotonic()
+        with self._lock:
+            fails, _ = self._entries.get(client_ip, (0, 0.0))
+            fails += 1
+            block_sec = 0.0
+            blocked_until = 0.0
+            if fails >= self.threshold:
+                exponent = min(10, fails - self.threshold)
+                block_sec = min(self.max_block_sec, self.base_block_sec * (2**exponent))
+                blocked_until = now + block_sec
+            self._entries[client_ip] = (fails, blocked_until)
+            self._entries.move_to_end(client_ip)
+            while len(self._entries) > self.max_clients:
+                self._entries.popitem(last=False)
+            return round(block_sec, 2)
+
+    def record_success(self, client_ip: str) -> None:
+        with self._lock:
+            self._entries.pop(client_ip, None)

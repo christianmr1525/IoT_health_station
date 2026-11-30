@@ -21,6 +21,7 @@ from backend import __version__
 from backend.clinical import WELLNESS_DISCLAIMER
 from backend.pipeline import TelemetryPipeline
 from backend.resilience import (
+    AuthFailureGuard,
     IdempotencyOutcome,
     IdempotencyStore,
     IPNetwork,
@@ -91,6 +92,7 @@ def _make_handler(
     idempotency: IdempotencyStore,
     api_key_ring: dict[str, str],
     trusted_proxies: tuple[IPNetwork, ...],
+    auth_guard: AuthFailureGuard,
 ) -> type[BaseHTTPRequestHandler]:
     static_root = STATIC_DIR.resolve()
     allowed_origins = {f"http://{h}" for h in allowed_hosts}
@@ -163,13 +165,23 @@ def _make_handler(
 
         def _guard_request(self, *, require_csrf: bool = False, require_auth: bool = False) -> bool:
             req_path = urlparse(self.path).path
+            client_ip = self._client_ip()
+            blocked, block_retry = auth_guard.is_blocked(client_ip)
+            if blocked:
+                self._send_json(
+                    {"error": "Too many failed authentication attempts"},
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                    extra_headers={"Retry-After": str(block_retry)},
+                )
+                return False
+
             host = (self.headers.get("Host") or "").strip().lower()
             if host not in allowed_hosts:
                 self._audit(event_type="host_reject", actor="anonymous", resource=req_path, outcome="403", detail=host)
                 self._send_json({"error": "Invalid Host header"}, HTTPStatus.FORBIDDEN)
                 return False
 
-            allowed, retry_after = rate_limiter.allow(self._client_ip())
+            allowed, retry_after = rate_limiter.allow(client_ip)
             if not allowed:
                 self._send_json(
                     {"error": "Rate limit exceeded"},
@@ -181,7 +193,14 @@ def _make_handler(
             if require_auth and api_key_ring:
                 matched_key = verify_api_key_ring(extract_api_key(self.headers), api_key_ring)
                 if matched_key is None:
-                    self._audit(event_type="auth_reject", actor="anonymous", resource=req_path, outcome="401")
+                    lock_sec = auth_guard.record_failure(client_ip)
+                    self._audit(
+                        event_type="auth_lockout" if lock_sec > 0 else "auth_reject",
+                        actor="anonymous",
+                        resource=req_path,
+                        outcome="429" if lock_sec > 0 else "401",
+                        detail=f"block_sec={lock_sec}" if lock_sec > 0 else "",
+                    )
                     self._send_json(
                         {"error": "Unauthorized"},
                         HTTPStatus.UNAUTHORIZED,
@@ -192,6 +211,7 @@ def _make_handler(
             if require_csrf:
                 sec_fetch_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 if sec_fetch_site == "cross-site":
+                    auth_guard.record_failure(client_ip)
                     self._audit(
                         event_type="csrf_reject",
                         actor="anonymous",
@@ -204,6 +224,7 @@ def _make_handler(
 
                 origin = (self.headers.get("Origin") or "").strip().lower()
                 if origin and origin not in allowed_origins:
+                    auth_guard.record_failure(client_ip)
                     self._audit(
                         event_type="csrf_reject",
                         actor="anonymous",
@@ -216,6 +237,7 @@ def _make_handler(
 
                 supplied = (self.headers.get("X-CSRF-Token") or "").strip()
                 if not supplied or not hmac.compare_digest(supplied, csrf_token):
+                    auth_guard.record_failure(client_ip)
                     self._audit(
                         event_type="csrf_reject",
                         actor="anonymous",
@@ -225,6 +247,9 @@ def _make_handler(
                     )
                     self._send_json({"error": "Missing or invalid X-CSRF-Token"}, HTTPStatus.FORBIDDEN)
                     return False
+
+            if (require_auth and api_key_ring) or require_csrf:
+                auth_guard.record_success(client_ip)
             return True
 
         def _serve_static(self, rel_path: str) -> None:
@@ -353,7 +378,14 @@ def _make_handler(
                 except ValueError:
                     self._send_json({"error": "Invalid limit parameter"}, HTTPStatus.BAD_REQUEST)
                     return
-                self._send_json({"events": pipeline.storage.get_audit_log(limit=limit)})
+                chain_valid, verified_rows = pipeline.storage.verify_audit_chain()
+                self._send_json(
+                    {
+                        "chain_valid": chain_valid,
+                        "verified_rows": verified_rows,
+                        "events": pipeline.storage.get_audit_log(limit=limit),
+                    }
+                )
                 return
 
             if path == "/api/stream":
@@ -529,12 +561,14 @@ def create_web_server(
     rate_limiter: TokenBucketRateLimiter | None = None,
     api_key_ring: dict[str, str] | None = None,
     trusted_proxies: tuple[IPNetwork, ...] = (),
+    auth_guard: AuthFailureGuard | None = None,
 ) -> tuple[ThreadingHTTPServer, str, int]:
     """Create the hardened HTTP server (pass `port=0` in tests for an ephemeral port)."""
     csrf_token = secrets.token_urlsafe(24)
     limiter = rate_limiter or TokenBucketRateLimiter(rate_per_sec=20.0, burst=60)
     idem = IdempotencyStore(ttl_sec=300.0)
     key_ring = dict(api_key_ring) if api_key_ring else {}
+    guard = auth_guard or AuthFailureGuard()
 
     server = _QuietThreadingHTTPServer((bind_host, port), BaseHTTPRequestHandler)
     actual_port = int(server.server_address[1])
@@ -560,5 +594,6 @@ def create_web_server(
         idempotency=idem,
         api_key_ring=key_ring,
         trusted_proxies=trusted_proxies,
+        auth_guard=guard,
     )
     return server, csrf_token, actual_port

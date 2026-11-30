@@ -25,13 +25,29 @@
 
 // Enable TLS (MQTTS on port 8883). Set CA_CERT_PEM when USE_TLS == 1.
 #define USE_TLS 0
+#define USE_MTLS 0
 #if USE_TLS
 static const char* MQTT_CA_CERT = R"EOF(
 -----BEGIN CERTIFICATE-----
 REPLACE_WITH_YOUR_BROKER_CA_CERTIFICATE
 -----END CERTIFICATE-----
 )EOF";
+#if USE_MTLS
+static const char* MQTT_CLIENT_CERT = R"EOF(
+-----BEGIN CERTIFICATE-----
+REPLACE_WITH_YOUR_DEVICE_CLIENT_CERTIFICATE
+-----END CERTIFICATE-----
+)EOF";
+static const char* MQTT_CLIENT_KEY = R"EOF(
+-----BEGIN PRIVATE KEY-----
+REPLACE_WITH_YOUR_DEVICE_PRIVATE_KEY
+-----END PRIVATE KEY-----
+)EOF";
 #endif
+#endif
+
+// Disable USB Serial 'p'/'r' pulse-oximeter pause commands by default in production
+#define ENABLE_SERIAL_CTRL 0
 
 // Hardware pins (ESP32 DevKit V4)
 #define PIN_MQ135 32
